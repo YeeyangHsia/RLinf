@@ -8660,3 +8660,65 @@ def test_paired_rollout_no_early_release(tmp_path):
     assert len(c.regions) == 32 and c.resident == 2 << 30
     with pytest.raises(RuntimeError, match="Out-of-order"):
         c._prepare_slot(4, 0, size // 2)
+
+
+def test_openpi_direct_load_validated_empty_only():
+    from rlinf.models.embodiment.openpi.checkpoint import _stage_bf16_backbone
+
+    m = torch.nn.Module()
+    m.llm = torch.nn.ParameterList(
+        [torch.nn.Parameter(torch.empty(3)) for _ in range(659)]
+    )
+    m.head = torch.nn.ParameterList(
+        [torch.nn.Parameter(torch.arange(2).float()) for _ in range(8)]
+    )
+    w = {
+        k: torch.randn_like(t).to(torch.bfloat16 if i < 545 else torch.float32)
+        for i, (k, t) in enumerate(m.state_dict().items())
+    }
+    check = SimpleNamespace(loaded=False, names=set(w))
+    original = [p.detach().clone() for p in m.head]
+    ids = list(map(id, m.parameters()))
+    _stage_bf16_backbone(m, w, check)
+    assert all(t.dtype == torch.bfloat16 for t in m.llm)
+    assert ids == list(map(id, m.parameters()))
+    assert all(torch.equal(t, r) for t, r in zip(m.head, original, strict=True))
+    m.load_state_dict(w)
+    for k, t in m.state_dict().items():
+        assert (
+            torch.equal(t, w[k].float().to(t.dtype)) and t.data_ptr() != w[k].data_ptr()
+        )
+
+
+@pytest.mark.parametrize(
+    "cause", ["absent", "loaded", "missing", "source", "shape", "dtype"]
+)
+def test_openpi_direct_load_refuses_before_any_change(cause):
+    from rlinf.models.embodiment.openpi.checkpoint import _stage_bf16_backbone
+
+    m = torch.nn.Module()
+    m.llm = torch.nn.ParameterList(
+        [torch.nn.Parameter(torch.ones(1)) for _ in range(659)]
+    )
+    m.head = torch.nn.ParameterList(
+        [torch.nn.Parameter(torch.ones(1)) for _ in range(8)]
+    )
+    w = {
+        k: v.bfloat16() if i < 545 else v.clone()
+        for i, (k, v) in enumerate(m.state_dict().items())
+    }
+    check = SimpleNamespace(loaded=cause == "loaded", names=set(w))
+    if cause == "absent":
+        check = None
+    if cause == "missing":
+        del w["llm.12"]
+    if cause == "source":
+        w["llm.10"] = torch.ones(1).half()
+    if cause == "shape":
+        w["llm.2"] = torch.ones(3).bfloat16()
+    if cause == "dtype":
+        m.llm[-1].data = m.llm[-1].data.bfloat16()
+    before = [(id(p), p.dtype, p.data_ptr()) for p in m.parameters()]
+    with pytest.raises(RuntimeError, match="Unverified"):
+        _stage_bf16_backbone(m, w, check)
+    assert [(id(p), p.dtype, p.data_ptr()) for p in m.parameters()] == before

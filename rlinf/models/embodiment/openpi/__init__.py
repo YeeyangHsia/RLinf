@@ -49,6 +49,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     """
     import pathlib
 
+    import torch
     from omegaconf import OmegaConf
 
     from rlinf.models.embodiment.openpi.pi0 import Pi0
@@ -305,6 +306,11 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             "use 'eval', 'sft', 'rl', 'dagger', or 'dsrl'."
         )
 
+    direct_bf16 = OmegaConf.select(model_cfg, "direct_bf16_load", default=False)
+    if direct_bf16 and (
+        init_check is None or target_dtype not in (None, torch.bfloat16)
+    ):
+        raise ValueError("Direct load requires a calibrated BF16 backbone")
     if full_weights_path is not None:
         load_full_weights(
             model,
@@ -316,7 +322,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         if init_check is None:
             load_base_safetensors(model, safetensors_path)
         else:
-            load_base_safetensors(model, safetensors_path, init_check=init_check)
+            load_base_safetensors(
+                model, safetensors_path, init_check=init_check, direct_bf16=direct_bf16
+            )
 
     _freeze_after_load(model, task)
     _apply_openpi_param_dtypes(model, target_dtype)
