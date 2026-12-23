@@ -20,7 +20,7 @@ from omegaconf import open_dict
 from omegaconf.omegaconf import OmegaConf
 
 from rlinf.config import validate_cfg
-from rlinf.runners.embodied_runner import EmbodiedRunner
+from rlinf.runners.embodied_runner import EmbodiedRunner, launch_components
 from rlinf.scheduler import Cluster
 from rlinf.utils.placement import HybridComponentPlacement
 from rlinf.workers.env.env_worker import EnvWorker
@@ -140,10 +140,6 @@ def main(cfg) -> None:
 
             actor_worker_cls = EmbodiedFSDPActor
 
-    actor_group = actor_worker_cls.create_group(cfg).launch(
-        cluster, name=cfg.actor.group_name, placement_strategy=actor_placement
-    )
-
     runner_cls = EmbodiedRunner
     if cfg.algorithm.loss_type == "embodied_refl":
         from rlinf.runners.refl_runner import ReFLRunner
@@ -188,12 +184,6 @@ def main(cfg) -> None:
             "Expected rollout.rollout_backend 'huggingface' or 'phyai' for "
             f"embodied training, got {rollout_backend!r}."
         )
-    rollout_group = rollout_worker_cls.create_group(cfg).launch(
-        cluster,
-        name=cfg.rollout.group_name,
-        placement_strategy=rollout_placement,
-    )
-
     # Create env worker group
     env_placement = component_placement.get_strategy("env")
     env_worker_cls = EnvWorker
@@ -201,8 +191,30 @@ def main(cfg) -> None:
         from rlinf.workers.env.supermimic_env_worker import SuperMimicEnvWorker
 
         env_worker_cls = SuperMimicEnvWorker
-    env_group = env_worker_cls.create_group(cfg).launch(
-        cluster, name=cfg.env.group_name, placement_strategy=env_placement
+    parallel = bool(cfg.runner.get("overlap_group_launch", False))
+    if parallel and (
+        cfg.algorithm.loss_type != "actor_critic"
+        or cfg.actor.model.model_type != "openpi"
+        or rollout_backend != "huggingface"
+        or use_training_pipeline
+        or cfg.runner.get("per_worker_log_path") is not None
+        or not cfg.runner.get("overlap_actor_init", False)
+    ):
+        raise ValueError(
+            "Concurrent launch requires resident OpenPI PPO groups without distributed log collection."
+        )
+
+    actor_group, rollout_group, env_group = launch_components(
+        parallel,
+        lambda: actor_worker_cls.create_group(cfg).launch(
+            cluster, name=cfg.actor.group_name, placement_strategy=actor_placement
+        ),
+        lambda: rollout_worker_cls.create_group(cfg).launch(
+            cluster, name=cfg.rollout.group_name, placement_strategy=rollout_placement
+        ),
+        lambda: env_worker_cls.create_group(cfg).launch(
+            cluster, name=cfg.env.group_name, placement_strategy=env_placement
+        ),
     )
 
     # Create reward worker group

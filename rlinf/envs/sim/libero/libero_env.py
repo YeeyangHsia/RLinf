@@ -246,7 +246,37 @@ class LiberoEnv(gym.Env):
 
     def _init_env(self) -> None:
         env_fns = self.get_env_fns()
-        self.env = ReconfigureSubprocEnv(env_fns, is_libero_mem=self.is_libero_mem)
+        split_step = bool(self.cfg.get("split_mujoco_step", False))
+        if split_step and (
+            self.is_eval
+            or self.cfg.task_suite_name.lower() != "libero_10"
+            or get_libero_type() != "standard"
+            or not self.skip_intermediate_renders
+        ):
+            raise ValueError(
+                "Split stepping requires standard LIBERO-10 training chunks."
+            )
+        cull_meshes = bool(self.cfg.get("cull_osmesa_meshes", False))
+        if cull_meshes and (
+            not split_step or os.environ.get("MUJOCO_GL", "").lower() != "osmesa"
+        ):
+            raise ValueError(
+                "Mesh culling requires split LIBERO-10 training with OSMesa."
+            )
+        parallel_cameras = bool(self.cfg.get("parallel_osmesa_cameras", False))
+        if parallel_cameras and not cull_meshes:
+            raise ValueError("Parallel cameras require LIBERO-10 OSMesa mesh culling.")
+        static_mesh_faces = bool(self.cfg.get("static_mesh_faces", False))
+        if static_mesh_faces and not parallel_cameras:
+            raise ValueError("Static mesh filtering requires parallel OSMesa cameras.")
+        self.env = ReconfigureSubprocEnv(
+            env_fns,
+            is_libero_mem=self.is_libero_mem,
+            split_step=split_step,
+            cull_meshes=cull_meshes,
+            parallel_cameras=parallel_cameras,
+            static_mesh_faces=static_mesh_faces,
+        )
 
     def get_env_fns(self) -> list[Callable[[], gym.Env]]:
         """Return simulator constructors for the current task assignments."""

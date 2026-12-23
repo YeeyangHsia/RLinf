@@ -16,6 +16,7 @@ import copy
 import multiprocessing
 import warnings
 from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from multiprocessing import connection
 from typing import Any, Callable, Optional, Union
 
@@ -71,12 +72,65 @@ def _set_camera_rendering(env, enabled: bool) -> None:
             observables[name]._enabled = enabled
 
 
+@contextmanager
+def _split_osc_step(env) -> Iterator[bool]:
+    """Use a single position and velocity pass before each OSC control update."""
+    import mujoco
+
+    sim = env.sim
+    model, data = sim.model._model, sim.data._data
+    robots = env.env.robots
+    # OSC reads position, velocity, Jacobians and inertia before applying
+    # torque. Other controllers or callbacks may need acceleration as well.
+    if (
+        model.opt.integrator != mujoco.mjtIntegrator.mjINT_EULER
+        or len(robots) != 1
+        or robots[0].controller.name != "OSC_POSE"
+        or robots[0].controller.sim is not sim
+        or mujoco.get_mjcb_control() is not None
+        or mujoco.get_mjcb_sensor() is not None
+        or mujoco.get_mjcb_passive() is not None
+        or "forward" in vars(sim)
+        or "step" in vars(sim)
+    ):
+        yield False
+        return
+
+    prepared = False
+
+    def prepare() -> None:
+        nonlocal prepared
+        # RobotEnv and its OSC controller both call forward before step.
+        if not prepared:
+            mujoco.mj_step1(model, data)
+            prepared = True
+
+    def integrate() -> None:
+        nonlocal prepared
+        if not prepared:
+            raise RuntimeError("Expected a MuJoCo forward pass before integration.")
+        mujoco.mj_step2(model, data)
+        prepared = False
+
+    # Scope both overrides to this process, simulator and action chunk.
+    # Resets and state restores still run full forward dynamics.
+    sim.forward, sim.step = prepare, integrate
+    try:
+        yield True
+        if prepared:
+            raise RuntimeError("Incomplete MuJoCo control step at chunk boundary.")
+    finally:
+        del sim.forward, sim.step
+
+
 def _worker(
     parent: connection.Connection,
     p: connection.Connection,
     env_fn_wrapper: CloudpickleWrapper,
     obs_bufs: Optional[Union[dict, tuple, ShArray]] = None,
     is_libero_mem: bool = False,
+    parallel_cameras: bool = False,
+    static_mesh_faces: bool = False,
 ) -> None:
     def _encode_obs(
         obs: Union[dict, tuple, np.ndarray], buffer: Union[dict, tuple, ShArray]
@@ -93,6 +147,23 @@ def _worker(
 
     parent.close()
     env = env_fn_wrapper.data()
+
+    def make_pair():
+        if not parallel_cameras:
+            return None
+        from rlinf.envs.sim.libero.camera_pair import CameraPair
+
+        return CameraPair(
+            env.sim._render_context_offscreen, static_mesh_faces=static_mesh_faces
+        )
+
+    def close_pair():
+        if parallel_cameras and culler is not None:
+            culler.close()
+
+    # Build the worker's context during simulator initialization, outside
+    # the measured rollout, and keep it across soft resets of this model.
+    culler = make_pair()
     # Soft reset reuses the MJCF model, so restore fields episodes mutate.
     site_rgba_baseline = np.array(env.sim.model.site_rgba, copy=True)
     # Reset settling steps must not advance LIBERO-Mem subgoals.
@@ -119,20 +190,39 @@ def _worker(
                     _encode_obs(env_return[0], obs_bufs)
                     env_return = (None, *env_return[1:])
                 p.send(env_return)
-            elif cmd == "step_chunk":
+            elif cmd in ("step_chunk", "split_step_chunk", "culled_step_chunk"):
                 # Only the last observation crosses the pipe. Snapshot metadata
                 # before the simulator can reuse a mutable info dictionary.
                 transitions = []
-                _set_camera_rendering(env, False)
-                try:
-                    for action in data[:-1]:
-                        _, _, done, info = _advance(action)
-                        transitions.append(copy.deepcopy((done, info)))
-                finally:
-                    _set_camera_rendering(env, True)
-                obs, _, done, info = _advance(data[-1])
-                transitions.append((done, info))
-                p.send((obs, transitions))
+                mode = (
+                    _split_osc_step(env) if cmd != "step_chunk" else nullcontext(False)
+                )
+                with mode as used:
+                    _set_camera_rendering(env, False)
+                    try:
+                        for action in data[:-1]:
+                            _, _, done, info = _advance(action)
+                            transitions.append(copy.deepcopy((done, info)))
+                    finally:
+                        _set_camera_rendering(env, True)
+                    if cmd == "culled_step_chunk":
+                        from rlinf.envs.sim.libero.mesh_culling import MeshCuller
+
+                        ctx = env.sim._render_context_offscreen
+                        if culler is None or culler.ctx is not ctx:
+                            close_pair()
+                            culler = (
+                                make_pair() if parallel_cameras else MeshCuller(ctx)
+                            )
+                        render = culler.capture()
+                    else:
+                        render = nullcontext()
+                    with render as counters:
+                        obs, _, done, info = _advance(data[-1])
+                    transitions.append((done, info))
+                if static_mesh_faces and cmd == "culled_step_chunk":
+                    counters = [*counters, *culler.main.face_stats]
+                p.send((obs, transitions, used, counters))
             elif cmd == "reset":
                 track_subgoals = False
                 soft_reset = bool(data.pop("soft_reset", False))
@@ -165,6 +255,7 @@ def _worker(
                 else:
                     p.send(obs)
             elif cmd == "close":
+                close_pair()
                 p.send(env.close())
                 p.close()
                 break
@@ -193,10 +284,13 @@ def _worker(
                 p.send(obs)
             elif cmd == "reconfigure":
                 OffScreenRenderEnv = import_libero_module("envs").OffScreenRenderEnv
+                close_pair()
+                culler = None
                 env.close()
                 seed = data.pop("seed")
                 env = OffScreenRenderEnv(**data)
                 env.seed(seed)
+                culler = make_pair()
                 site_rgba_baseline = np.array(env.sim.model.site_rgba, copy=True)
                 track_subgoals = False
                 p.send(None)
@@ -262,6 +356,8 @@ def _worker(
                 raise NotImplementedError
     except KeyboardInterrupt:
         p.close()
+    finally:
+        close_pair()
 
 
 class ReconfigureSubprocEnvWorker(SubprocEnvWorker):
@@ -270,6 +366,8 @@ class ReconfigureSubprocEnvWorker(SubprocEnvWorker):
         env_fn: Callable[[], gym.Env],
         share_memory: bool = False,
         is_libero_mem: bool = False,
+        parallel_cameras: bool = False,
+        static_mesh_faces: bool = False,
     ):
         ctx = multiprocessing.get_context("spawn")
         self.parent_remote, self.child_remote = ctx.Pipe()
@@ -287,6 +385,8 @@ class ReconfigureSubprocEnvWorker(SubprocEnvWorker):
             CloudpickleWrapper(env_fn),
             self.buffer,
             is_libero_mem,
+            parallel_cameras,
+            static_mesh_faces,
         )
         self.process = ctx.Process(target=_worker, args=args, daemon=True)
         self.process.start()
@@ -309,11 +409,24 @@ class ReconfigureSubprocEnv(SubprocVectorEnv):
         self,
         env_fns: list[Callable[[], gym.Env]],
         is_libero_mem: bool = False,
+        split_step: bool = False,
+        cull_meshes: bool = False,
+        parallel_cameras: bool = False,
+        static_mesh_faces: bool = False,
         **kwargs: Any,
     ) -> None:
+        self.split_step = split_step
+        self.cull_meshes = cull_meshes
+        self.parallel_cameras = parallel_cameras
+        self.static_mesh_faces = static_mesh_faces
+
         def worker_fn(fn: Callable[[], gym.Env]) -> ReconfigureSubprocEnvWorker:
             return ReconfigureSubprocEnvWorker(
-                fn, share_memory=False, is_libero_mem=is_libero_mem
+                fn,
+                share_memory=False,
+                is_libero_mem=is_libero_mem,
+                parallel_cameras=parallel_cameras,
+                static_mesh_faces=static_mesh_faces,
             )
 
         BaseVectorEnv.__init__(self, env_fns, worker_fn, **kwargs)
@@ -350,8 +463,11 @@ class ReconfigureSubprocEnv(SubprocVectorEnv):
             each control step, in the same environment order as step().
         """
         self._assert_is_not_closed()
+        command = "split_step_chunk" if self.split_step else "step_chunk"
+        if self.cull_meshes:
+            command = "culled_step_chunk"
         for worker, chunk in zip(self.workers, actions, strict=True):
-            worker.parent_remote.send(("step_chunk", chunk))
+            worker.parent_remote.send((command, chunk))
 
         # Drain ready pipes first so a slow simulator cannot block image
         # transfer from workers that have already finished.
@@ -360,7 +476,31 @@ class ReconfigureSubprocEnv(SubprocVectorEnv):
         while pending:
             for pipe in connection.wait(pending):
                 replies[pending.pop(pipe)] = pipe.recv()
-        observations, trajectories = zip(*replies, strict=True)
+        observations, trajectories, used, counters = zip(*replies, strict=True)
+        if self.split_step:
+            from rlinf.utils.logging import get_logger
+
+            get_logger().info(
+                "MuJoCo split active=%d batch=%d actions=%d",
+                sum(used),
+                len(used),
+                actions.shape[1],
+            )
+            if self.cull_meshes:
+                totals = list(map(sum, zip(*counters, strict=True)))
+                get_logger().info(
+                    "OSMesa cull frames=%d changed=%d meshes=%d triangles=%d checked=%d mismatches=%d",
+                    *totals[:6],
+                )
+                if self.parallel_cameras:
+                    get_logger().info(
+                        "OSMesa parallel pairs=%d checked=%d mismatches=%d",
+                        *totals[6:9],
+                    )
+                    if self.static_mesh_faces:
+                        get_logger().info(
+                            "OSMesa static frames=%d triangles=%d", *totals[9:]
+                        )
         last = actions.shape[1] - 1
         for step, records in enumerate(zip(*trajectories, strict=True)):
             dones, infos = zip(*records, strict=True)

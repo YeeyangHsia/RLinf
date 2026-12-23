@@ -540,8 +540,8 @@ class RolloutOutput(AccumulatorOutput):
             trajectory.env_name = spec.name
             shards_per_source = self._geometry.shards_per_source(env_rank)
             source_index = (
-                (env_rank - spec.ranks.start) * self._geometry.stage_num + stage_id
-            )
+                env_rank - spec.ranks.start
+            ) * self._geometry.stage_num + stage_id
             shards = trajectory.split(shards_per_source)
             for shard_index, shard in enumerate(shards):
                 global_index = source_index * shards_per_source + shard_index

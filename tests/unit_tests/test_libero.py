@@ -581,3 +581,287 @@ def test_libero_chunk_preserves_control_steps_and_env_order():
         assert all(x["rendered"] and x["count"] == 4 for x in infos)
     finally:
         env.close()
+
+
+def _osc_simulator():
+    from types import SimpleNamespace
+
+    mj = pytest.importorskip("mujoco")
+
+    class Sim:
+        def __init__(self):
+            m = mj.MjModel.from_xml_string(
+                '<mujoco><worldbody><body><joint type="slide" name="x"/>'
+                '<geom type="sphere" size=".1"/></body></worldbody>'
+                '<actuator><motor joint="x"/></actuator></mujoco>'
+            )
+            self.model = SimpleNamespace(_model=m)
+            self.data = SimpleNamespace(_data=mj.MjData(m))
+
+        def forward(self):
+            mj.mj_forward(self.model._model, self.data._data)
+
+        def step(self):
+            mj.mj_step(self.model._model, self.data._data)
+
+    sim = Sim()
+    controller = SimpleNamespace(name="OSC_POSE", sim=sim)
+    return SimpleNamespace(
+        sim=sim, env=SimpleNamespace(robots=[SimpleNamespace(controller=controller)])
+    )
+
+
+def test_libero_split_step_keeps_euler_dynamics():
+    from rlinf.envs.sim.libero.venv import _split_osc_step
+
+    ref, fast = _osc_simulator(), _osc_simulator()
+    with _split_osc_step(fast) as used:
+        assert used
+        for force in np.linspace(-1.0, 1.0, 25):
+            for sim in (ref.sim, fast.sim):
+                sim.forward()
+                sim.forward()
+                sim.data._data.ctrl[:] = force
+                sim.step()
+            a, b = ref.sim.data._data, fast.sim.data._data
+            np.testing.assert_array_equal(a.qpos, b.qpos)
+            np.testing.assert_array_equal(a.qvel, b.qvel)
+            assert a.time == b.time
+    assert "forward" not in vars(fast.sim) and "step" not in vars(fast.sim)
+
+
+@pytest.mark.parametrize("reason", ["controller", "integrator", "exception"])
+def test_libero_split_step_guard_and_restore(reason):
+    from rlinf.envs.sim.libero.venv import _split_osc_step
+
+    env = _osc_simulator()
+    if reason == "controller":
+        env.env.robots[0].controller.name = "JOINT_VELOCITY"
+    if reason == "integrator":
+        import mujoco
+
+        env.sim.model._model.opt.integrator = mujoco.mjtIntegrator.mjINT_RK4
+    if reason == "exception":
+        with pytest.raises(RuntimeError, match="before integration"):
+            with _split_osc_step(env) as used:
+                assert used
+                env.sim.step()
+    else:
+        with _split_osc_step(env) as used:
+            assert not used
+            env.sim.forward()
+            env.sim.step()
+    assert "forward" not in vars(env.sim) and "step" not in vars(env.sim)
+
+
+@pytest.mark.parametrize(
+    "xyz, hidden",
+    [
+        ((0.0, 0.0, -2.0), False),
+        ((2.05, 0.0, -2.0), False),
+        ((3.0, 0.0, -2.0), True),
+        ((-3.0, 0.0, -2.0), True),
+        ((0.0, 3.0, -2.0), True),
+        ((0.0, -3.0, -2.0), True),
+        ((0.0, 0.0, 1.0), True),
+        ((0.0, 0.0, -12.0), True),
+    ],
+)
+def test_libero_mesh_frustum(xyz, hidden):
+    mj = pytest.importorskip("mujoco")
+    from rlinf.envs.sim.libero.mesh_culling import _outside, _planes
+
+    cam = mj.MjvGLCamera()
+    cam.pos[:] = 0
+    cam.forward[:] = [0, 0, -1]
+    cam.up[:] = [0, 1, 0]
+    cam.frustum_top, cam.frustum_bottom = 1.0, -1.0
+    cam.frustum_near, cam.frustum_far = 1.0, 10.0
+    cam.frustum_center, cam.frustum_width = 0.0, 0.0
+    geom = mj.MjvGeom()
+    geom.mat[:] = np.eye(3)
+    geom.pos[:] = xyz
+    box = np.array([0.0, 0.0, 0.0, 0.1, 0.1, 0.1])
+    assert bool(_outside(geom, box, cam.pos, *_planes(cam, 1.0))) == hidden
+
+
+def test_libero_mesh_reflection_and_shadow_guard():
+    mj = pytest.importorskip("mujoco")
+    from rlinf.envs.sim.libero.mesh_culling import _outside, _reflections, _visible_pass
+
+    model = mj.MjModel.from_xml_string("<mujoco/>")
+    scene = mj.MjvScene(model, maxgeom=4)
+    scene.ngeom = 1
+    mirror = scene.geoms[0]
+    mirror.reflectance = 0.5
+    mirror.type = mj.mjtGeom.mjGEOM_BOX
+    mirror.pos[:] = (0.0, 0.0, -0.1)
+    mirror.mat[:] = np.eye(3)
+    mirror.size[:] = (0.2, 0.2, 0.1)
+    mirror.dataid = -1
+    scene.flags[mj.mjtRndFlag.mjRND_REFLECTION] = 1
+    (view,) = _reflections(scene, np.array([0.0, 0.0, 1.0]))
+    obj = mj.MjvGeom()
+    obj.mat[:] = np.eye(3)
+    box = np.array([0, 0, 0, 0.02, 0.02, 0.02])
+    obj.pos[:] = (0.0, 0.0, 2.0)
+    assert not _outside(obj, box, *view)
+    obj.pos[:] = (2.0, 0.0, 2.0)
+    assert _outside(obj, box, *view)
+    assert _reflections(scene, np.array([0.0, 0.0, 0.001])) is None
+    mirror.type = mj.mjtGeom.mjGEOM_PLANE
+    assert not _visible_pass(scene)
+    mirror.reflectance = 0.0
+    scene.flags[mj.mjtRndFlag.mjRND_SHADOW] = 1
+    scene.nlight = 1
+    scene.lights[0].castshadow = 1
+    assert not _visible_pass(scene)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_libero_parallel_cameras_validate_and_release(monkeypatch, changed):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.libero import camera_pair as cameras
+
+    class Main:
+        def __init__(self, ctx):
+            self.stats = [0] * 6
+
+        @contextmanager
+        def capture(self):
+            self.stats = [0] * 6
+            yield self.stats
+
+    released = []
+
+    class Wrist:
+        def __init__(self, ctx):
+            pass
+
+        def draw(self, w, h, cam, data, *args):
+            return np.array([data.time + int(changed)]), [1, 0, 0, 0, 0, 0]
+
+        def close(self):
+            released.append(True)
+
+    class Sim:
+        def render(self, **opts):
+            return np.array([data.time])
+
+    monkeypatch.setattr(cameras, "MeshCuller", Main)
+    monkeypatch.setattr(cameras, "_WristContext", Wrist)
+    data = SimpleNamespace(time=1)
+    sim = Sim()
+    ctx = SimpleNamespace(
+        sim=sim,
+        model=SimpleNamespace(camera_name2id=lambda _: 1),
+        data=SimpleNamespace(_data=data),
+        vopt=None,
+        pert=None,
+        scn=SimpleNamespace(flags=np.arange(2)),
+    )
+    pair = cameras.CameraPair(ctx)
+    try:
+        for step in range(2):
+            data.time = step + 3
+            with pair.capture() as counters:
+                sim.render(width=256, height=256, camera_name="agentview")
+                image = sim.render(
+                    width=256, height=256, camera_name="robot0_eye_in_hand"
+                )
+                assert image.item() == data.time
+            assert "render" not in vars(sim)
+            assert pair.pending is None
+            assert counters[6:] == (
+                [1, 1, int(changed)] if step == 0 else [int(not changed), 0, 0]
+            )
+        with pytest.raises(ValueError), pair.capture():
+            sim.render(width=256, height=256, camera_name="agentview")
+            raise ValueError("interrupted")
+        assert pair.pending is None
+        assert "render" not in vars(sim)
+    finally:
+        pair.close()
+        pair.close()
+    assert released == [True]
+
+
+def test_static_mesh_keeps_grazing_faces_and_reflections():
+    from rlinf.envs.sim.libero.static_mesh import _visible_faces
+
+    vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    faces = np.array([[0, 1, 2], [0, 2, 1]])
+    plane = np.array([[1.0, 0.0, 0.0]])
+    direct = (np.array([0.0, 0.0, 1.0]), plane, np.array([-0.5]))
+    reflected = (np.array([0.0, 0.0, -1.0]), plane, np.array([-1.03]))
+    assert _visible_faces(vertices, faces, [direct]).tolist() == [True, False]
+    assert _visible_faces(vertices, faces, [direct, reflected]).all()
+    outside = (direct[0], plane, np.array([-1.011]))
+    assert not _visible_faces(vertices, faces, [outside]).any()
+    grazing = (np.array([0.0, 0.0, 0.01]), plane, np.array([-1.005]))
+    assert _visible_faces(vertices, faces, [grazing]).all()
+
+
+def test_static_mesh_restores_lists_and_guards_view(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.libero import static_mesh as static
+
+    geom = SimpleNamespace(objid=3, pos=np.zeros(3), mat=np.eye(3))
+    model = SimpleNamespace(nmesh=1, mesh_facenum=[52000])
+    ctx = SimpleNamespace(
+        con=SimpleNamespace(baseMesh=10, rangeMesh=2),
+        scn=SimpleNamespace(flags=np.zeros(1)),
+        model=SimpleNamespace(_model=model),
+    )
+    bank = static.StaticMeshBank()
+    monkeypatch.setattr(static, "_candidates", lambda *_: {0: geom})
+
+    def build(*args):
+        bank.base, bank.saved = 30, 25000
+
+    monkeypatch.setattr(bank, "_build", build)
+
+    def draw(rect, scene, con):
+        if con.baseMesh == 30:
+            raise ValueError("draw failed")
+        assert con.baseMesh == 10
+
+    monkeypatch.setattr(static.mj, "mjr_render", draw)
+    view = [(np.zeros(3), np.eye(3), np.zeros(3))]
+    with pytest.raises(ValueError, match="draw failed"):
+        bank.draw(ctx, None, view)
+    assert ctx.con.baseMesh == 10
+    geom.pos[0] += 1
+    assert bank.draw(ctx, None, view) == 0
+    geom.pos[0] -= 1
+    view[0][0][2] += 1
+    assert bank.draw(ctx, None, view) == 0
+
+
+def test_static_mesh_bounds_across_mirror_resets():
+    from rlinf.envs.sim.libero.static_mesh import _covered_planes, _visible_faces
+
+    eye = np.array([0.0, 0.0, 1.0])
+    xyz = np.array([[0.0, 3.0, 0.0], [0.01, 3.0, 0.0], [0.0, 3.01, 0.0]])
+    faces = np.array([[0, 1, 2]])
+    direct = (eye, np.array([[1.0, 0.0, 0.0]]), np.array([-2.0]))
+    plane = np.array([[1.0, 0.0, 0.0]])
+
+    def rotate(theta):
+        return np.array([[np.cos(theta), np.sin(theta), 0.0]])
+
+    assert _covered_planes([plane], [rotate(0.04)])
+    assert not _covered_planes([plane], [rotate(0.08)])
+    assert not _covered_planes([plane], [])
+    assert not _covered_planes([plane], [np.full_like(plane, np.nan)])
+    # A triangle outside the nominal reflected cone enters after reset.
+    offset = np.array([-0.10])
+    assert ((xyz - eye) @ plane.T + offset < -0.04).all()
+    assert ((xyz - eye) @ rotate(0.04).T + offset > 0).all()
+    assert _visible_faces(xyz, faces, [direct, (eye, plane, offset)]).all()
+    assert not _visible_faces(
+        xyz, faces, [direct, (eye, plane, np.array([-0.30]))]
+    ).any()

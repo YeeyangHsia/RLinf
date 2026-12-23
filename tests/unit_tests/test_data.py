@@ -8265,3 +8265,74 @@ def test_collect_launcher_sigint(tmp_path):
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
             proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_embodied_overlap_actor_init_order(parallel):
+    from types import SimpleNamespace
+
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    trace = []
+
+    def worker(name):
+        def start():
+            trace.append(name)
+            return SimpleNamespace(wait=lambda: trace.append("wait_" + name))
+
+        return SimpleNamespace(init_worker=start)
+
+    ctx = SimpleNamespace(
+        actor=worker("actor"),
+        env=worker("env"),
+        rollout=worker("rollout"),
+        reward=None,
+        cfg=SimpleNamespace(
+            runner={"overlap_actor_init": parallel},
+            actor={"enable_offload": False},
+            rollout={"enable_offload": False},
+        ),
+        logger=SimpleNamespace(info=lambda *args: None),
+    )
+    EmbodiedRunner.init_workers(ctx)
+    expected = ["rollout", "env", "wait_rollout", "wait_env", "wait_actor"]
+    expected.insert(2 if parallel else 4, "actor")
+    assert trace == expected
+    trace.clear()
+    ctx.cfg.runner["overlap_actor_init"] = True
+    ctx.cfg.actor["enable_offload"] = True
+    with pytest.raises(ValueError, match="resident models"):
+        EmbodiedRunner.init_workers(ctx)
+    assert trace == []
+
+
+@pytest.mark.parametrize("parallel", [True, False])
+def test_component_launch_order_and_barrier(parallel):
+    from threading import Barrier
+
+    from rlinf.runners.embodied_runner import launch_components
+
+    barrier = Barrier(3, timeout=10)
+    calls = []
+
+    def start(index):
+        if parallel:
+            barrier.wait()
+        calls.append(index)
+        return index
+
+    results = launch_components(
+        parallel, lambda: start(0), lambda: start(1), lambda: start(2)
+    )
+    assert results == (0, 1, 2)
+    assert (sorted(calls) if parallel else calls) == [0, 1, 2]
+
+
+def test_component_launch_reports_errors():
+    from rlinf.runners.embodied_runner import launch_components
+
+    def fail():
+        raise RuntimeError("worker failed")
+
+    with pytest.raises(RuntimeError, match="worker failed"):
+        launch_components(True, lambda: None, fail)

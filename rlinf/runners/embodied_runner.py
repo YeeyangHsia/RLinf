@@ -18,6 +18,7 @@ import queue
 import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Union
 
 from omegaconf.dictconfig import DictConfig
@@ -54,6 +55,17 @@ if TYPE_CHECKING:
         AsyncMultiStepRolloutWorker,
     )
     from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+
+def launch_components(parallel, *factories):
+    """Join independent Ray launches in declaration order before binding consumers."""
+    if not parallel:
+        return tuple(fn() for fn in factories)
+    with ThreadPoolExecutor(
+        max_workers=len(factories), thread_name_prefix="launch"
+    ) as pool:
+        futures = [pool.submit(fn) for fn in factories]
+        return tuple(future.result() for future in futures)
 
 
 class EmbodiedRunner:
@@ -99,14 +111,10 @@ class EmbodiedRunner:
             else None
         )
 
-        # Data channels
-        self.env_channel = Channel.create("Env")
-        self.rollout_channel = Channel.create("Rollout")
-        # Trajectory assembly runs on the channel worker, so neither the env
-        # nor the rollout worker has to hold partial trajectory state.
-        self.actor_channel = None
-        if self.cfg.env.get("train") is not None:
-            self.actor_channel = Channel.create(
+        def actor_channel():
+            if self.cfg.env.get("train") is None:
+                return None
+            return Channel.create(
                 "Actor",
                 collector=select_trajectory_collector(self.cfg),
                 dispatcher=select_trajectory_dispatcher(self.cfg),
@@ -114,6 +122,14 @@ class EmbodiedRunner:
                 producers=[self.rollout],
                 consumers=[self.actor],
             )
+
+        # All producer and consumer groups have registered at this point.
+        self.env_channel, self.rollout_channel, self.actor_channel = launch_components(
+            self.cfg.runner.get("overlap_group_launch", False),
+            lambda: Channel.create("Env"),
+            lambda: Channel.create("Rollout"),
+            actor_channel,
+        )
         if self.reward is not None:
             self.reward_channel = Channel.create("Reward")
         else:
@@ -180,16 +196,37 @@ class EmbodiedRunner:
         )
 
     def init_workers(self):
-        # create worker in order to decrease the maximum memory usage
+        # The default serial order limits peak memory. Only overlap independent
+        # groups for a fresh run with resident models and no reward worker.
+        parallel = bool(self.cfg.runner.get("overlap_actor_init", False))
+        if parallel and (
+            self.reward is not None
+            or self.cfg.runner.get("resume_dir", None) is not None
+            or self.cfg.actor.get("enable_offload", True)
+            or self.cfg.rollout.get("enable_offload", True)
+        ):
+            raise ValueError(
+                "Overlapping actor initialization requires fresh, resident models and no reward worker."
+            )
+
+        started = time.monotonic()
         rollout_handle = self.rollout.init_worker()
         env_handle = self.env.init_worker()
+        actor_handle = self.actor.init_worker() if parallel else None
 
         if self.reward is not None:
             self.reward.init_worker().wait()
 
         rollout_handle.wait()
         env_handle.wait()
-        self.actor.init_worker().wait()
+        if actor_handle is None:
+            actor_handle = self.actor.init_worker()
+        actor_handle.wait()
+        if parallel:
+            self.logger.info(
+                "Concurrent actor, rollout and environment initialization finished in %.3f s",
+                time.monotonic() - started,
+            )
 
         resume_dir = self.cfg.runner.get("resume_dir", None)
         if resume_dir is None:
