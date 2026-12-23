@@ -8336,3 +8336,103 @@ def test_component_launch_reports_errors():
 
     with pytest.raises(RuntimeError, match="worker failed"):
         launch_components(True, lambda: None, fail)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "match",
+        "last",
+        "override",
+        "other_rank",
+        "other_step",
+        "unrelated",
+        "external",
+        "offset",
+        "different_size",
+        "other_fields",
+        "disabled",
+        "joint",
+        "different_value",
+        "rng_mismatch",
+    ],
+)
+def test_rollout_reuse_openpi_value_guard(case, monkeypatch):
+    w = object.__new__(MultiStepRolloutWorker)
+    w.enable_dagger = w.enable_prefix = w.enable_rlt = w.value_only_bootstrap = False
+    w.prefix_runtime = w.rlt_feature_model = None
+    cfg = SimpleNamespace(
+        add_value_head=True,
+        value_after_vlm=True,
+        noise_method="flow_sde",
+        rl_mode="default",
+        is_nft=False,
+        joint_logprob=case == "joint",
+    )
+    w.hf_model = SimpleNamespace(
+        training=False, device=SimpleNamespace(type="npu"), rl_cfg=cfg, num_steps=5
+    )
+    w._reuse_checked = (1, 0)
+    w._reuse_failed = case == "disabled"
+    w.log_info = Mock()
+    now = TrajectorySource(
+        TrajectoryKey(1, 0, 0, 0, 4), 32, offset=int(case == "offset")
+    )
+    prev = TrajectorySource(
+        TrajectoryKey(
+            int(case != "other_step"),
+            0,
+            int(case == "other_rank"),
+            0,
+            2 if case == "unrelated" else 3,
+        ),
+        32,
+    )
+    obs = {"states": torch.ones(32, 8)}
+    part = EnvPart(
+        sources=[prev],
+        transition=EnvTransition(),
+        next_obs=obs if case == "override" else None,
+        requires_inference=True,
+    )
+    req = PolicyInput(
+        obs=obs,
+        sources=[now],
+        env_parts=[part],
+        request_sizes=[32],
+        is_last=case == "last",
+        external_actions=torch.zeros(32, 10, 7) if case == "external" else None,
+    )
+    value = torch.ones(16 if case == "different_size" else 32, 1)
+    fields = {"rng": None} if case == "other_fields" else {}
+    w._consume_openpi_draws = Mock()
+    if case in ("different_value", "rng_mismatch"):
+        w._reuse_checked = None
+        gen = torch.Generator()
+        monkeypatch.setattr(torch, "Generator", lambda device: gen)
+        monkeypatch.setattr(
+            torch,
+            "npu",
+            SimpleNamespace(get_rng_state=lambda device: torch.get_rng_state()),
+            raising=False,
+        )
+        ref = value.clone()
+        if case == "different_value":
+            ref[0, 0] += 1
+        else:
+            w._consume_openpi_draws.side_effect = (
+                lambda model, n, rng, stream: rng.randint(1, 5)
+            )
+        w._predict_bootstrap = Mock(return_value={"prev_values": ref})
+        result = w._reuse_current_bootstrap(req, value, obs, fields)
+        assert result["prev_values"] is ref and w._reuse_failed
+        assert w._reuse_current_bootstrap(req, value, obs, fields) is None
+        return
+    result = w._reuse_current_bootstrap(req, value, obs, fields)
+    if case == "match":
+        w._consume_openpi_draws.assert_called_once_with(w.hf_model, 32)
+        assert torch.equal(result["prev_values"], value)
+        assert result["prev_values"].data_ptr() != value.data_ptr()
+    else:
+        w._consume_openpi_draws.assert_not_called()
+        assert result is None
