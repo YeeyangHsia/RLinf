@@ -17,14 +17,38 @@
 
 import logging
 import os
+import re
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, ClassVar, Optional, Union
 
 from ray._private.accelerators.npu import NPUAcceleratorManager
 
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 logger = logging.getLogger(__name__)
+
+# Env vars that hand the per-worker profiler settings from `Cluster.allocate`
+# to the worker process. They are only set on workers selected by
+# `cluster.profiling.worker_groups`.
+NPU_PROFILE_ENABLED_ENV = "RLINF_NPU_PROFILE_ENABLED"
+NPU_PROFILE_OUT_DIR_ENV = "RLINF_NPU_PROFILE_OUT_DIR"
+NPU_PROFILE_NAME_ENV = "RLINF_NPU_PROFILE_NAME"
+NPU_PROFILE_LEVEL_ENV = "RLINF_NPU_PROFILE_LEVEL"
+NPU_PROFILE_L2_ENV = "RLINF_NPU_PROFILE_L2"
+NPU_PROFILE_WITH_STACK_ENV = "RLINF_NPU_PROFILE_WITH_STACK"
+NPU_PROFILE_WITH_MODULES_ENV = "RLINF_NPU_PROFILE_WITH_MODULES"
+NPU_PROFILE_RECORD_SHAPES_ENV = "RLINF_NPU_PROFILE_RECORD_SHAPES"
+NPU_PROFILE_MEMORY_ENV = "RLINF_NPU_PROFILE_MEMORY"
+
+# The open torch_npu profiler of this worker process, owned by the profiling
+# window the runner opens and closes around one training step.
+_npu_step_profiler = None
+
+# CANN accepts only these characters in a profiling output path. The run log
+# directory contains ':' from its timestamp, so the derived default path needs
+# normalization before it reaches the exporter.
+_UNSAFE_PATH_CHARS = re.compile(r"[^./_\-\s~0-9a-zA-Z]")
 
 if TYPE_CHECKING:
     from ...collective import CollectiveGroupOptions
@@ -33,7 +57,68 @@ if TYPE_CHECKING:
 @AcceleratorManager.register_profiling_config(AcceleratorType.NPU)
 @dataclass
 class AscendNPUProfileConfig(ProfileConfig):
-    """Ascend NPU profiling configuration."""
+    """Ascend NPU profiling with the in-process torch_npu profiler.
+
+    Unlike the command-wrapping backends, collection runs inside each worker:
+    the runner opens a window with ``start_profile`` and closes it with
+    ``stop_profile``, and every profiled worker exports one
+    MindStudio-Insight-importable ``*_ascend_pt`` tree under ``output_dir``.
+    """
+
+    BACKEND_TYPE: ClassVar[str] = "msprof"
+
+    backend: str = "msprof"
+    """Profiling backend identifier — always ``"msprof"`` for this class."""
+
+    level: Union[int, str] = "1"
+    """CANN profiler level: ``none``, ``0``, ``1`` or ``2``.
+
+    ``1`` adds AI Core pipeline utilization through ``PipeUtilization``; ``2``
+    collects CANN's fuller metric set. Higher levels cost more wall time and
+    disk.
+    """
+
+    l2_cache: bool = False
+    """Collect L2 cache sampling; increases the profiler overhead."""
+
+    with_stack: bool = False
+    """Record Python call stacks of CPU-side operators.
+
+    This is the setting that answers "which Python line issued this operator".
+    It needs the Python-level stack unwinding and can dominate the export size.
+    """
+
+    with_modules: bool = False
+    """Record the module hierarchy of CPU-side operators."""
+
+    record_shapes: bool = False
+    """Record tensor shapes in operator events."""
+
+    profile_memory: bool = False
+    """Record NPU memory allocation and release events."""
+
+    def __post_init__(self):
+        """Normalize and validate the CANN profiler level and output path."""
+        super().__post_init__()
+        self.level = str(self.level).strip().lower()
+        assert self.level in ("none", "0", "1", "2"), (
+            f"cluster.profiling.level must be one of none, 0, 1, 2, got {self.level!r}."
+        )
+        if self.output_dir is not None:
+            output_dir = str(self.output_dir)
+            safe_output_dir = _UNSAFE_PATH_CHARS.sub("-", output_dir)
+            if safe_output_dir != output_dir:
+                logger.warning(
+                    "CANN rejects characters outside [A-Za-z0-9._~ /-] in the "
+                    "profiling path; writing to %r instead of %r.",
+                    safe_output_dir,
+                    output_dir,
+                )
+                self.output_dir = safe_output_dir
+
+    def check(self) -> bool:
+        """Return whether this node has Ascend NPU devices to profile."""
+        return NPUAcceleratorManager.get_current_node_num_accelerators() > 0
 
 
 def boolean_attention_mask(attn_mask, _cache={}, *, use_cache: bool = True):
@@ -249,3 +334,132 @@ class AscendNPUManager(AcceleratorManager):
     def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
         """Get the accelerator CCL process group options."""
         return None
+
+    # ------------------------------------------------------------------
+    # Profiling API — in-process torch_npu profiler (CANN msprof)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def get_profiling_env_vars(
+        profiling_cfg: "AscendNPUProfileConfig",
+        output_prefix: str,
+    ) -> dict[str, str]:
+        """Return the env vars that configure the profiler inside the worker."""
+        return {
+            NPU_PROFILE_ENABLED_ENV: "1",
+            NPU_PROFILE_OUT_DIR_ENV: os.path.dirname(output_prefix),
+            NPU_PROFILE_NAME_ENV: os.path.basename(output_prefix),
+            NPU_PROFILE_LEVEL_ENV: profiling_cfg.level,
+            NPU_PROFILE_L2_ENV: "1" if profiling_cfg.l2_cache else "0",
+            NPU_PROFILE_WITH_STACK_ENV: "1" if profiling_cfg.with_stack else "0",
+            NPU_PROFILE_WITH_MODULES_ENV: "1" if profiling_cfg.with_modules else "0",
+            NPU_PROFILE_RECORD_SHAPES_ENV: "1" if profiling_cfg.record_shapes else "0",
+            NPU_PROFILE_MEMORY_ENV: "1" if profiling_cfg.profile_memory else "0",
+        }
+
+    @staticmethod
+    def start_profiling(step_idx: Optional[int] = None) -> None:
+        """Open the torch_npu profiler window for this worker.
+
+        A worker without the profiling env vars set is not profiled, even
+        though the runner dispatches the window to every compute group.
+        """
+        global _npu_step_profiler
+        if os.environ.get(NPU_PROFILE_ENABLED_ENV) != "1":
+            return
+        if _npu_step_profiler is not None:
+            return
+        try:
+            import torch_npu
+            from torch_npu.profiler import AiCMetrics, ProfilerActivity, ProfilerLevel
+        except ImportError:
+            logger.warning(
+                "Ascend profiling is configured for this worker but torch_npu "
+                "is not installed; skipping the profiler window."
+            )
+            return
+        if not torch_npu.npu.is_available():
+            logger.warning(
+                "Ascend profiling is configured for this worker but no NPU is "
+                "available in it; skipping the profiler window."
+            )
+            return
+
+        level_name = os.environ.get(NPU_PROFILE_LEVEL_ENV, "1").lower()
+        profiler_level = {
+            "none": ProfilerLevel.Level_none,
+            "0": ProfilerLevel.Level0,
+            "1": ProfilerLevel.Level1,
+            "2": ProfilerLevel.Level2,
+        }[level_name]
+        out_dir = os.environ.get(NPU_PROFILE_OUT_DIR_ENV, os.getcwd())
+        worker_name = os.environ.get(NPU_PROFILE_NAME_ENV, "rlinf_profile").replace(
+            "%p", str(os.getpid())
+        )
+        if step_idx is not None:
+            worker_name = f"{worker_name}_step{step_idx}"
+        os.makedirs(out_dir, exist_ok=True)
+
+        profiler = torch_npu.profiler.profile(
+            activities=[ProfilerActivity.CPU, ProfilerActivity.NPU],
+            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(
+                dir_name=out_dir,
+                worker_name=worker_name,
+            ),
+            experimental_config=torch_npu.profiler._ExperimentalConfig(
+                profiler_level=profiler_level,
+                aic_metrics=(
+                    AiCMetrics.PipeUtilization
+                    if level_name in ("1", "2")
+                    else AiCMetrics.AiCoreNone
+                ),
+                l2_cache=os.environ.get(NPU_PROFILE_L2_ENV) == "1",
+                msprof_tx=True,
+            ),
+            with_stack=os.environ.get(NPU_PROFILE_WITH_STACK_ENV) == "1",
+            with_modules=os.environ.get(NPU_PROFILE_WITH_MODULES_ENV) == "1",
+            record_shapes=os.environ.get(NPU_PROFILE_RECORD_SHAPES_ENV) == "1",
+            profile_memory=os.environ.get(NPU_PROFILE_MEMORY_ENV) == "1",
+        )
+        profiler.start()
+        _npu_step_profiler = profiler
+        logger.info(
+            "Ascend profiler window opened at step %s (level=%s) -> %s",
+            step_idx,
+            level_name,
+            os.path.join(out_dir, worker_name),
+        )
+
+    @staticmethod
+    def stop_profiling() -> None:
+        """Close the window and export the collected profile of this worker."""
+        global _npu_step_profiler
+        if _npu_step_profiler is None:
+            return
+        _npu_step_profiler.stop()
+        _npu_step_profiler = None
+        logger.info("Ascend profiler window closed.")
+
+    @staticmethod
+    def is_profiling_active() -> bool:
+        """Return whether this worker has an open profiler window."""
+        return _npu_step_profiler is not None
+
+    @staticmethod
+    @contextmanager
+    def profiling_range(
+        label: str,
+        color: Optional[str] = None,
+        domain: Optional[str] = None,
+    ):
+        """Mark the enclosed block with an mstx range while profiling is active."""
+        if _npu_step_profiler is None:
+            yield
+            return
+        from torch_npu.npu import mstx
+
+        range_id = mstx.range_start(label)
+        try:
+            yield
+        finally:
+            mstx.range_end(range_id)

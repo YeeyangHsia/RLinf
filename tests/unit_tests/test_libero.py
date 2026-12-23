@@ -228,13 +228,31 @@ def libero_reset_env(tmp_path_factory):
 import gym
 import numpy as np
 
+class _Observable:
+    def __init__(self):
+        self._enabled = True
+
+class _Model:
+    def __init__(self):
+        self.site_rgba = np.zeros((1, 4))
+
+class _Sim:
+    def __init__(self):
+        self.model = _Model()
+
 class OffScreenRenderEnv(gym.Env):
     observation_space = gym.spaces.Box(-np.inf, np.inf, shape=(2,))
     action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
 
     def __init__(self, **kwargs):
+        self.hard_reset = True
         self.fixture_pos = np.zeros(3)
         self.dynamic_state = np.zeros(2)
+        self.sim = _Sim()
+        self._observables = {
+            "agentview_image": _Observable(),
+            "robot0_eye_in_hand_image": _Observable(),
+        }
 
     def seed(self, seed):
         self.reset_seed = seed
@@ -242,6 +260,12 @@ class OffScreenRenderEnv(gym.Env):
         return [seed]
 
     def reset(self):
+        self.last_reset_hard_reset = self.hard_reset
+        self.cameras_enabled_during_reset = any(
+            obs._enabled for obs in self._observables.values()
+        )
+        self.sim.model.site_rgba += 1.0
+        self.last_site_rgba = float(self.sim.model.site_rgba[0, 0])
         self.fixture_pos = self.rng.uniform(size=3)
         self.dynamic_state = np.zeros(2)
         return self.dynamic_state.copy()
@@ -292,6 +316,19 @@ class OffScreenRenderEnv(gym.Env):
                     del sys.modules[name]
 
 
+def test_same_task_reset_state_ids_stay_within_current_task(libero_reset_env):
+    env = libero_reset_env
+    env._generator = np.random.default_rng(0)
+    env.task_ids = np.array([0, 1, 0, 1])
+    env.cumsum_trial_id_bins = np.array([2, 5])
+
+    ids = env.same_task_reset_state_ids(np.array([0, 1]))
+
+    assert ids.shape == (2,)
+    assert 0 <= ids[0] < 2
+    assert 2 <= ids[1] < 5
+
+
 def test_art_grouped_reset_matches_static_fixtures(libero_reset_env):
     env = libero_reset_env
     env.cfg.art_grouped_reset = True
@@ -299,6 +336,10 @@ def test_art_grouped_reset_matches_static_fixtures(libero_reset_env):
     env._reconfigure(np.zeros(4, dtype=int), np.arange(4))
 
     assert env.env.get_env_attr("reset_seed") == [168, 168, 170, 170]
+    assert env.env.get_env_attr("last_reset_hard_reset") == [False] * 4
+    assert env.env.get_env_attr("hard_reset") == [True] * 4
+    assert env.env.get_env_attr("cameras_enabled_during_reset") == [False] * 4
+    assert env.env.get_env_attr("last_site_rgba") == [1.0] * 4
     fixtures = env.env.get_env_attr("fixture_pos")
     np.testing.assert_array_equal(fixtures[0], fixtures[1])
     np.testing.assert_array_equal(fixtures[2], fixtures[3])
@@ -472,11 +513,19 @@ def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     env.prev_step_reward = np.zeros(2)
     env._elapsed_steps = np.zeros(2, dtype=np.int32)
     env._init_metrics()
-    env.env = DummyVectorEnv([Simulator, Simulator])
+
+    class _CameraDummyVectorEnv(DummyVectorEnv):
+        def set_camera_rendering(self, enabled: bool, id=None) -> None:
+            """Mirror the production vector env interface for the reset path."""
+            self.camera_calls.append(enabled)
+
+    env.env = _CameraDummyVectorEnv([Simulator, Simulator])
+    env.env.camera_calls = []
 
     counts = []
     try:
         env.reset(reset_state_ids=env.reset_state_ids)
+        assert env.env.camera_calls[-1] is True
         for _ in range(6):
             _, _, terminations, truncations, infos = env.chunk_step(np.zeros((2, 2, 7)))
             counted = (terminations | truncations).any(dim=1)

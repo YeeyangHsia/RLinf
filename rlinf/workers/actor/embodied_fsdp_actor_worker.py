@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import math
+import os
+import random
 from collections import defaultdict
 from functools import cached_property
 from typing import Any, Callable, Iterator
@@ -103,6 +105,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
     """
 
     def __init__(self, cfg: DictConfig):
+        os.environ.setdefault("HCCL_DETERMINISTIC", "true")
+        torch.use_deterministic_algorithms(True, warn_only=True)
         Worker.__init__(self)
         super().__init__(cfg.actor, self._world_size, self._rank)
         self.cfg = cfg
@@ -194,6 +198,13 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         Initialize the actor worker. build the model and use corresponding training backend,
         if needed, offload model parameters and optimizer states to CPU.
         """
+        seed = int(self.cfg.actor.seed)
+        random.seed(seed)
+        np.random.seed(seed % (2**32))
+        torch.manual_seed(seed)
+        self.torch_platform.manual_seed(seed)
+        if hasattr(self.torch_platform, "manual_seed_all"):
+            self.torch_platform.manual_seed_all(seed)
         self.setup_model_and_optimizer()
 
         if self.enable_offload:
@@ -944,6 +955,38 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
         return loss
 
+    @staticmethod
+    def _mean_training_metrics(metrics: dict[str, list[Any]]) -> dict[str, float]:
+        """Average metric lists with one accelerator-to-host transfer."""
+        mean_metrics: dict[str, float] = {}
+        device_means: list[tuple[str, torch.Tensor]] = []
+        for key, values in metrics.items():
+            if values and all(isinstance(value, torch.Tensor) for value in values):
+                device_means.append(
+                    (
+                        key,
+                        torch.stack([value.detach().reshape(-1) for value in values])
+                        .float()
+                        .mean(),
+                    )
+                )
+            else:
+                mean_metrics[key] = float(
+                    np.mean(
+                        [
+                            value.detach().cpu().item()
+                            if isinstance(value, torch.Tensor)
+                            else value
+                            for value in values
+                        ]
+                    )
+                )
+        if device_means:
+            keys = [key for key, _ in device_means]
+            means = torch.stack([mean for _, mean in device_means]).tolist()
+            mean_metrics.update(zip(keys, means, strict=True))
+        return mean_metrics
+
     @Worker.timer("run_training")
     def run_training(self) -> None:
         """
@@ -957,7 +1000,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         self.model.train()
         self._order_training_batch()
 
-        metrics = {}
+        metrics: dict[str, list[Any]] = {}
         if self.cfg.algorithm.get("recompute_logprobs", False):
             for pool, env_name in zip(
                 self.rollout_batches, self._pool_env_names, strict=True
@@ -985,8 +1028,6 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     micro_batch_entries[idx] = None
                     del batch
 
-                self.torch_platform.empty_cache()
-
                 grad_norm, lr_list = self.optimizer_step()
                 data = self.build_optimizer_step_metrics(grad_norm, lr_list)
                 append_to_dict(metrics, data)
@@ -995,7 +1036,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         self.optimizer.zero_grad()
         clear_memory()
         explained_variance_stats = pop_critic_explained_variance_stats(metrics)
-        mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
+        mean_metric_dict = self._mean_training_metrics(metrics)
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
@@ -1012,7 +1053,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
     def train_micro_batch(
         self,
         micro_batch: dict[str, torch.Tensor],
-        metrics: dict[str, list[float]],
+        metrics: dict[str, list[Any]],
         *,
         is_last: bool,
         global_batch_rows: int | None = None,
@@ -1119,8 +1160,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             ),
         )
 
-        loss, metrics_data = policy_loss(**loss_kwargs)
-        entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
+        loss, metrics_data = policy_loss(**loss_kwargs, defer_metrics=True)
+        entropy_loss: torch.Tensor | None = None
         if compute_entropy and not loss_kwargs["critic_warmup"]:
             entropy = output_dict.get("entropy", None)
             if entropy is not None and self.cfg.algorithm.entropy_bonus <= 0:
@@ -1148,11 +1189,15 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 )
                 if self.cfg.algorithm.entropy_bonus > 0:
                     loss -= self.cfg.algorithm.entropy_bonus * entropy_loss
-        metrics_data["actor/entropy_loss"] = entropy_loss.detach().item()
+        metrics_data["actor/entropy_loss"] = (
+            entropy_loss.detach() if entropy_loss is not None else 0.0
+        )
         if compute_entropy:
-            metrics_data["actor/entropy"] = entropy_loss.detach().item()
+            metrics_data["actor/entropy"] = metrics_data["actor/entropy_loss"]
             metrics_data["actor/entropy_bonus_term"] = (
-                self.cfg.algorithm.entropy_bonus * entropy_loss.detach().item()
+                entropy_loss.detach() * self.cfg.algorithm.entropy_bonus
+                if entropy_loss is not None
+                else 0.0
             )
 
         if self.enable_sft_co_train:
@@ -1164,7 +1209,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         with backward_ctx:
             self.grad_scaler.scale(loss).backward()
 
-        metrics_data["actor/total_loss"] = loss.detach().item()
+        metrics_data["actor/total_loss"] = loss.detach()
         append_to_dict(metrics, metrics_data)
 
     def set_global_step(self, global_step: int) -> None:
@@ -1175,8 +1220,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if hasattr(self.model, "set_global_step"):
             self.model.set_global_step(global_step)
 
-    def finish_global_batch(self, metrics: dict[str, list[float]]) -> None:
-        self.torch_platform.empty_cache()
+    def finish_global_batch(self, metrics: dict[str, list[Any]]) -> None:
         grad_norm, lr_list = self.optimizer_step()
         self.optimizer.zero_grad()
         metric_data = self.build_optimizer_step_metrics(grad_norm, lr_list)

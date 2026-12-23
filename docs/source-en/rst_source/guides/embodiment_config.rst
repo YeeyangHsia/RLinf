@@ -204,6 +204,12 @@ env
    * - ``env.train.max_steps_per_rollout_epoch`` / ``env.eval.max_steps_per_rollout_epoch``
      - Maximum environment steps collected per rollout epoch. Must be divisible by
        ``actor.model.num_action_chunks``.
+   * - ``env.train.rollout_continuation``
+     - Keep an environment whose episode did not end on its last observation
+       instead of resetting it at every rollout step, and reset only the
+       environments whose episode ended. Episodes then span consecutive rollout
+       steps up to ``max_episode_steps``. Default false; requires
+       ``auto_reset: false``.
    * - ``env.train.envs`` / ``env.eval.envs``
      - Env configurations keyed by name, which make ``env.train`` or ``env.eval`` heterogeneous. Each runs on its own block of env workers. See :doc:`hetero_envs`.
    * - ``env.train.policy_obs`` / ``env.eval.policy_obs``

@@ -37,6 +37,10 @@ from rlinf.scheduler import (
 from rlinf.scheduler.cluster.cluster import ClusterEnvVar, PathEnvMergeMode
 from rlinf.scheduler.cluster.config import ClusterConfig
 from rlinf.scheduler.hardware.accelerators.amd_gpu import RocprofSysConfig
+from rlinf.scheduler.hardware.accelerators.ascend_npu import (
+    AscendNPUManager,
+    AscendNPUProfileConfig,
+)
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NsightConfig
 
 
@@ -647,6 +651,126 @@ def test_cluster_config_profiling_rejects_unknown_backend():
 
     with pytest.raises(ValueError, match="Unknown profiling backend"):
         ClusterConfig.from_dict_cfg(config)
+
+
+def test_cluster_config_parses_ascend_msprof_profiling_settings():
+    config = DictConfig(
+        {
+            "num_nodes": 1,
+            "component_placement": {},
+            "profiling": {
+                "backend": "msprof",
+                "worker_groups": ["ActorGroup"],
+                "steps": [0],
+                "level": 2,
+                "l2_cache": True,
+                "with_stack": True,
+                "profile_memory": True,
+            },
+        }
+    )
+
+    cluster_cfg = ClusterConfig.from_dict_cfg(config)
+
+    assert cluster_cfg.profiling is not None
+    assert isinstance(cluster_cfg.profiling, AscendNPUProfileConfig)
+    assert cluster_cfg.profiling.backend == "msprof"
+    assert cluster_cfg.profiling.level == "2"
+    assert cluster_cfg.profiling.l2_cache is True
+    assert cluster_cfg.profiling.with_stack is True
+    assert cluster_cfg.profiling.profile_memory is True
+    assert cluster_cfg.profiling.worker_groups == ["ActorGroup"]
+    assert cluster_cfg.profiling.steps == [0]
+
+
+def test_ascend_msprof_normalizes_output_path_for_cann(tmp_path):
+    unsafe_dir = str(tmp_path / "20261212-10:46:02-libero" / "profiling")
+
+    profiling_cfg = AscendNPUProfileConfig(output_dir=unsafe_dir)
+
+    assert profiling_cfg.output_dir == unsafe_dir.replace(":", "-")
+
+
+def test_ascend_msprof_keeps_safe_output_path(tmp_path):
+    safe_dir = str(tmp_path / "20261212-10-46-02-libero" / "profiling")
+
+    profiling_cfg = AscendNPUProfileConfig(output_dir=safe_dir)
+
+    assert profiling_cfg.output_dir == safe_dir
+
+
+def test_ascend_msprof_rejects_unknown_profiler_level():
+    with pytest.raises(AssertionError, match="level must be one of"):
+        AscendNPUProfileConfig(level="3")
+
+
+def test_ascend_msprof_env_vars_carry_output_and_level(tmp_path):
+    profiling_cfg = AscendNPUProfileConfig(
+        level=1, l2_cache=True, with_stack=True, record_shapes=True
+    )
+
+    env_vars = AscendNPUManager.get_profiling_env_vars(
+        profiling_cfg, str(tmp_path / "rlinf_profile_ActorGroup_0_%p")
+    )
+
+    assert env_vars == {
+        "RLINF_NPU_PROFILE_ENABLED": "1",
+        "RLINF_NPU_PROFILE_OUT_DIR": str(tmp_path),
+        "RLINF_NPU_PROFILE_NAME": "rlinf_profile_ActorGroup_0_%p",
+        "RLINF_NPU_PROFILE_LEVEL": "1",
+        "RLINF_NPU_PROFILE_L2": "1",
+        "RLINF_NPU_PROFILE_WITH_STACK": "1",
+        "RLINF_NPU_PROFILE_WITH_MODULES": "0",
+        "RLINF_NPU_PROFILE_RECORD_SHAPES": "1",
+        "RLINF_NPU_PROFILE_MEMORY": "0",
+    }
+
+
+def test_ascend_msprof_skips_workers_without_the_profiling_env(monkeypatch):
+    monkeypatch.delenv("RLINF_NPU_PROFILE_ENABLED", raising=False)
+
+    AscendNPUManager.start_profiling(0)
+
+    assert AscendNPUManager.is_profiling_active() is False
+
+
+def test_ascend_msprof_skips_workers_without_an_npu(monkeypatch, tmp_path):
+    if AcceleratorUtil.get_accelerator_type() == AcceleratorType.NPU:
+        pytest.skip("covers the worker path without NPU devices")
+    monkeypatch.setenv("RLINF_NPU_PROFILE_ENABLED", "1")
+    monkeypatch.setenv("RLINF_NPU_PROFILE_OUT_DIR", str(tmp_path))
+    monkeypatch.setenv("RLINF_NPU_PROFILE_NAME", "rlinf_profile_test_%p")
+    monkeypatch.setenv("RLINF_NPU_PROFILE_LEVEL", "1")
+    monkeypatch.setenv("RLINF_NPU_PROFILE_L2", "0")
+
+    AscendNPUManager.start_profiling(0)
+
+    assert AscendNPUManager.is_profiling_active() is False
+
+
+def test_ascend_msprof_backend_is_available_only_on_npu_nodes():
+    is_npu_node = AcceleratorUtil.get_accelerator_type() == AcceleratorType.NPU
+
+    assert AscendNPUProfileConfig().check() is is_npu_node
+
+
+def test_ascend_msprof_default_preset_profiles_actor_and_rollout():
+    preset_path = (
+        Path(__file__).resolve().parents[2]
+        / "examples"
+        / "embodiment"
+        / "config"
+        / "profile"
+        / "msprof.yaml"
+    )
+    preset_cfg = OmegaConf.load(preset_path)
+    msprof_cfg = AscendNPUProfileConfig(
+        **OmegaConf.to_container(preset_cfg, resolve=True)
+    )
+
+    assert msprof_cfg.backend == "msprof"
+    assert msprof_cfg.level == "1"
+    assert msprof_cfg.worker_groups == ["ActorGroup", "RolloutGroup"]
 
 
 def test_nsight_default_preset_enables_cpu_sampling_and_cuda_backtrace():

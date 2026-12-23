@@ -91,6 +91,8 @@ def _worker(
 
     parent.close()
     env = env_fn_wrapper.data()
+    # Soft reset reuses the MJCF model, so restore fields episodes mutate.
+    site_rgba_baseline = np.array(env.sim.model.site_rgba, copy=True)
     # Reset settling steps must not advance LIBERO-Mem subgoals.
     track_subgoals = False
     try:
@@ -117,7 +119,19 @@ def _worker(
                 p.send(env_return)
             elif cmd == "reset":
                 track_subgoals = False
-                retval = env.reset(**data)
+                soft_reset = bool(data.pop("soft_reset", False))
+                if soft_reset:
+                    rob = getattr(env, "env", env)
+                    while hasattr(rob, "env"):
+                        rob = rob.env
+                    prev_hard_reset = rob.hard_reset
+                    rob.hard_reset = False
+                    env.sim.model.site_rgba[:] = site_rgba_baseline
+                try:
+                    retval = env.reset(**data)
+                finally:
+                    if soft_reset:
+                        rob.hard_reset = prev_hard_reset
                 reset_returns_info = (
                     isinstance(retval, (tuple, list))
                     and len(retval) == 2
@@ -167,6 +181,7 @@ def _worker(
                 seed = data.pop("seed")
                 env = OffScreenRenderEnv(**data)
                 env.seed(seed)
+                site_rgba_baseline = np.array(env.sim.model.site_rgba, copy=True)
                 track_subgoals = False
                 p.send(None)
             elif cmd == "reset_memory_progress":
@@ -295,6 +310,10 @@ class ReconfigureSubprocEnv(SubprocVectorEnv):
 
         for j, i in enumerate(id):
             self.workers[i].reconfigure_env_fn(env_fns[j])
+
+    def reset(self, id=None, **kwargs):
+        """Reset environments without rebuilding each simulator's MJCF model."""
+        return super().reset(id=id, soft_reset=True, **kwargs)
 
     def reset_memory_progress(self, id=None):
         """Start goal tracking after reset settling has completed."""

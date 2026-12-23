@@ -15,6 +15,7 @@
 import asyncio
 import copy
 import gc
+import random
 import time
 from dataclasses import replace
 from typing import Any, Callable, Collection, Hashable, Iterable, Literal, Optional
@@ -222,7 +223,13 @@ class MultiStepRolloutWorker(Worker):
             )
 
         if self.cfg.rollout.get("seed", None) is not None:
-            torch.manual_seed(int(self.cfg.rollout.seed) + self._rank)
+            seed = int(self.cfg.rollout.seed) + self._rank
+            random.seed(seed)
+            np.random.seed(seed % (2**32))
+            torch.manual_seed(seed)
+            self.torch_platform.manual_seed(seed)
+            if hasattr(self.torch_platform, "manual_seed_all"):
+                self.torch_platform.manual_seed_all(seed)
         self.hf_model: BasePolicy = get_model(rollout_model_config)
         if self.value_only_bootstrap and getattr(
             type(self.hf_model), "predict_value_batch", None

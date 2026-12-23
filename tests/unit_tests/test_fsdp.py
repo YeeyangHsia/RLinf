@@ -3079,6 +3079,145 @@ def test_embodied_fsdp_actor_forwards_algorithm_cfg_to_policy_loss(monkeypatch):
         LOSS_REGISTRY.pop("test_embodied_custom_cfg_loss", None)
 
 
+def test_embodied_actor_training_defers_metric_host_transfers(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.algorithms.registry import LOSS_REGISTRY, register_policy_loss
+    from rlinf.scheduler import Worker
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+
+    @register_policy_loss("test_embodied_deferred_metrics_loss")
+    def _embodied_loss(logprobs, advantages, loss_mask, **kwargs):
+        loss = (-logprobs * advantages).mean()
+        return loss, {"actor/policy_loss": loss.detach()}
+
+    class _TinyEmbodiedPolicy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros((2, 1, 2)))
+
+        def forward(self, **kwargs):
+            return {"logprobs": self.w}
+
+    actor = object.__new__(EmbodiedFSDPActor)
+    actor.device = torch.device("cpu")
+    actor.amp_context = nullcontext()
+    actor.before_micro_batch = lambda *_args, **_kwargs: nullcontext()
+    actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+    actor.gradient_accumulation = 1
+    actor.optimizer_steps = 0
+    actor.critic_warmup_steps = 0
+    actor.enable_sft_co_train = False
+    actor.model = _TinyEmbodiedPolicy()
+    actor.cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied"},
+            "actor": {"model": {"model_type": "mlp_policy", "action_dim": 2}},
+            "algorithm": {
+                "adv_type": "grpo",
+                "loss_type": "test_embodied_deferred_metrics_loss",
+                "logprob_type": "chunk_level",
+                "reward_type": "chunk_level",
+                "clip_ratio_high": 0.2,
+                "clip_ratio_low": 0.2,
+                "entropy_bonus": 0.0,
+            },
+        }
+    )
+    micro_batch = {
+        "prev_logprobs": torch.zeros((2, 1, 2)),
+        "advantages": torch.ones((2,)),
+        "loss_mask": torch.ones((2,), dtype=torch.bool),
+        "loss_mask_ratio": torch.ones((2,)),
+        "forward_inputs": {},
+    }
+    metrics: dict[str, list] = {}
+
+    def fail_item(_tensor):
+        raise AssertionError("metric tensor transferred to host inside a micro-batch")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "item", fail_item)
+            actor.train_micro_batch(
+                micro_batch, metrics, is_last=True, global_batch_rows=2
+            )
+            actor.train_micro_batch(
+                micro_batch, metrics, is_last=True, global_batch_rows=2
+            )
+
+        assert all(
+            isinstance(value, torch.Tensor) for value in metrics["actor/policy_loss"]
+        )
+        assert all(
+            isinstance(value, torch.Tensor) for value in metrics["actor/total_loss"]
+        )
+        assert metrics["actor/entropy_loss"] == [0.0, 0.0]
+        reduced = actor._mean_training_metrics(metrics)
+        assert reduced["actor/policy_loss"] == pytest.approx(
+            metrics["actor/policy_loss"][0].item()
+        )
+        assert reduced["actor/total_loss"] == pytest.approx(
+            metrics["actor/total_loss"][0].item()
+        )
+        assert reduced["actor/entropy_loss"] == pytest.approx(0.0)
+    finally:
+        LOSS_REGISTRY.pop("test_embodied_deferred_metrics_loss", None)
+
+
+def test_embodied_actor_training_clears_cache_once_per_step(monkeypatch):
+    import inspect
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from rlinf.workers.actor import embodied_fsdp_actor_worker as actor_module
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    actor = object.__new__(EmbodiedFSDPActor)
+    actor.is_weight_offloaded = False
+    actor.is_optimizer_offloaded = False
+    actor._timer_metrics = {}
+    actor.model = SimpleNamespace(train=lambda: None)
+    actor._order_training_batch = lambda: None
+    actor.cfg = OmegaConf.create(
+        {"algorithm": {"update_epoch": 1, "recompute_logprobs": False}}
+    )
+    actor._global_batch_entries = lambda: iter(
+        [
+            [(None, {"prev_logprobs": torch.zeros((1, 1))})],
+            [(None, {"prev_logprobs": torch.zeros((1, 1))})],
+        ]
+    )
+    actor.optimizer = SimpleNamespace(zero_grad=lambda: None)
+    actor.optimizer_step = lambda: (1.0, [1e-4])
+    actor.build_optimizer_step_metrics = lambda grad_norm, lrs: {
+        "actor/grad_norm": grad_norm,
+        "actor/lr": lrs[0],
+    }
+    actor.lr_scheduler = SimpleNamespace(step=lambda: None)
+    actor.torch_platform = MagicMock()
+    actor.train_micro_batch = lambda **kwargs: actor_module.append_to_dict(
+        kwargs["metrics"], {"actor/metric": torch.tensor(1.0)}
+    )
+
+    clear_calls: list[bool] = []
+    monkeypatch.setattr(actor_module, "clear_memory", lambda: clear_calls.append(True))
+    monkeypatch.setattr(actor_module, "all_reduce_dict", lambda data, **_kw: data)
+
+    metrics = inspect.unwrap(EmbodiedFSDPActor.run_training)(actor)
+
+    assert clear_calls == [True]
+    actor.torch_platform.empty_cache.assert_not_called()
+    assert metrics["actor/grad_norm"] == pytest.approx(1.0)
+    assert metrics["actor/metric"] == pytest.approx(1.0)
+
+    actor.finish_global_batch({})
+    actor.torch_platform.empty_cache.assert_not_called()
+
+
 def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch):
     from contextlib import nullcontext
 

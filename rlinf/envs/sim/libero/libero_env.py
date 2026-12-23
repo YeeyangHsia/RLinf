@@ -913,11 +913,15 @@ class LiberoEnv(gym.Env):
         task_ids, trial_ids = self._get_task_and_trial_ids_from_reset_state_ids(
             reset_state_ids
         )
+        variant = get_libero_type()
         for j, env_id in enumerate(env_idx):
             task_changed = self.task_ids[env_id] != task_ids[j]
             self.task_ids[env_id] = task_ids[j]
             self.trial_ids[env_id] = trial_ids[j]
-            if task_changed or not self.is_eval:
+            # Pro/plus pick a new perturbed BDDL per reset even within a task, so
+            # they keep rebuilding there; standard LIBERO only needs a new env on
+            # a task change, which lets continuation resets reuse the simulator.
+            if task_changed or (variant != "standard" and not self.is_eval):
                 reconfig_env_idx.append(env_id)
         if reconfig_env_idx:
             env_fn_params = self.get_env_fn_params(reconfig_env_idx)
@@ -931,6 +935,9 @@ class LiberoEnv(gym.Env):
                 for env_id in range(self.num_envs)
             ]
         self.env.seed(reset_seed)
+        # Reset observations are replaced by the settling step below, so keep
+        # cameras off while resetting state.
+        self.env.set_camera_rendering(False, id=env_idx)
         self.env.reset(id=env_idx)
         variant = os.environ.get(
             "LIBERO_TYPE",
@@ -941,6 +948,17 @@ class LiberoEnv(gym.Env):
         if variant != "plus":
             init_state = self._get_reset_states(env_idx=env_idx)
             self.env.set_init_state(init_state=init_state, id=env_idx)
+
+    def same_task_reset_state_ids(self, env_idx: np.ndarray) -> np.ndarray:
+        """Draw reset ids from each env's current task so its simulator can be reused."""
+        env_idx = np.asarray(env_idx, dtype=np.int64)
+        task_ids = self.task_ids[env_idx]
+        starts = np.concatenate(
+            (np.zeros(1, dtype=np.int64), self.cumsum_trial_id_bins[:-1])
+        )[task_ids]
+        sizes = self.cumsum_trial_id_bins[task_ids] - starts
+        trials = self._generator.integers(0, sizes)
+        return starts + trials.astype(np.int64)
 
     def reset(
         self,
@@ -968,17 +986,24 @@ class LiberoEnv(gym.Env):
             num_reset_states = len(env_idx)
             reset_state_ids = self._get_random_reset_state_ids(num_reset_states)
 
-        self._reconfigure(reset_state_ids, env_idx)
-        # Preserve LIBERO's existing 15-step settling behavior unless a model
-        # explicitly requests a different reset wait (FastWAM uses 30).
-        num_steps_wait = int(self.cfg.get("num_steps_wait", 15))
-        for _ in range(num_steps_wait):
-            zero_actions = np.zeros((len(env_idx), 7))
-            if self.cfg.reset_gripper_open:
-                zero_actions[:, -1] = -1
-            raw_obs, _reward, terminations, info_lists = self.env.step(
-                zero_actions, env_idx
-            )
+        try:
+            self._reconfigure(reset_state_ids, env_idx)
+            # Preserve LIBERO's existing 15-step settling behavior unless a
+            # model explicitly requests a different reset wait (FastWAM uses
+            # 30). Only the final step renders; _reconfigure left cameras off.
+            num_steps_wait = int(self.cfg.get("num_steps_wait", 15))
+            if num_steps_wait > 0:
+                for step_idx in range(num_steps_wait):
+                    if step_idx == num_steps_wait - 1:
+                        self.env.set_camera_rendering(True, id=env_idx)
+                    zero_actions = np.zeros((len(env_idx), 7))
+                    if self.cfg.reset_gripper_open:
+                        zero_actions[:, -1] = -1
+                    raw_obs, _reward, terminations, info_lists = self.env.step(
+                        zero_actions, env_idx
+                    )
+        finally:
+            self.env.set_camera_rendering(True, id=env_idx)
         if self.current_raw_obs is None:
             self.current_raw_obs = [None] * self.num_envs
         for i, idx in enumerate(env_idx):

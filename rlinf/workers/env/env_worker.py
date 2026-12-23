@@ -103,6 +103,9 @@ class EnvWorker(Worker):
         self.collect_prev_infos = self.cfg.rollout.get("collect_prev_infos", True)
         self.collect_final_values = self.cfg.rollout.get("collect_final_values", True)
         self.stage_num = self.cfg.rollout.pipeline_stage_num
+        # Per-stage final done flags of the last training rollout, used to
+        # continue unfinished episodes instead of rebuilding every env.
+        self._last_train_dones: list[np.ndarray | None] = [None] * self.stage_num
         loss_type = OmegaConf.select(self.cfg, "algorithm.loss_type", default="")
         self.enable_prefix = is_prefix_off_policy_loss(loss_type) or loss_type in {
             "rlt_ac",
@@ -839,9 +842,46 @@ class EnvWorker(Worker):
 
         env_outputs: list[EnvOutput] = []
         if not self.train_assignment.cfg.auto_reset:
+            continuation = bool(
+                self.train_assignment.cfg.get("rollout_continuation", False)
+            )
             for stage_id in range(self.stage_num):
-                self.env_list[stage_id].is_start = True
-                extracted_obs, infos = self.env_list[stage_id].reset()
+                env = self.env_list[stage_id]
+                last_dones = self._last_train_dones[stage_id] if continuation else None
+                if (
+                    last_dones is not None
+                    and self.last_obs_list
+                    and not last_dones.any()
+                ):
+                    # No episode ended: continue from the previous observation.
+                    extracted_obs = self.last_obs_list[stage_id]
+                    infos = {}
+                    if self.last_intervened_info_list:
+                        intervene_actions, intervene_flags = (
+                            self.last_intervened_info_list[stage_id]
+                        )
+                    else:
+                        intervene_actions, intervene_flags = None, None
+                elif last_dones is not None and self.last_obs_list:
+                    # Reset only the envs whose episode ended. Keep their task and
+                    # draw a new trial from it so standard LIBERO can reuse the sim.
+                    reset_env_idx = np.flatnonzero(last_dones)
+                    same_task_ids = getattr(env, "same_task_reset_state_ids", None)
+                    if continuation and same_task_ids is not None:
+                        reset_state_ids = same_task_ids(reset_env_idx)
+                    elif getattr(env, "use_fixed_reset_state_ids", False):
+                        reset_state_ids = env.reset_state_ids[reset_env_idx]
+                    else:
+                        reset_state_ids = None
+                    extracted_obs, infos = env.reset(
+                        env_idx=reset_env_idx,
+                        reset_state_ids=reset_state_ids,
+                    )
+                    intervene_actions, intervene_flags = None, None
+                else:
+                    env.is_start = True
+                    extracted_obs, infos = env.reset()
+                    intervene_actions, intervene_flags = None, None
                 dones = get_zero_dones()
                 terminations = dones.clone()
                 truncations = dones.clone()
@@ -852,6 +892,8 @@ class EnvWorker(Worker):
                         dones=dones,
                         terminations=terminations,
                         truncations=truncations,
+                        intervene_actions=intervene_actions,
+                        intervene_flags=intervene_flags,
                     ),
                     final_obs=(
                         infos["final_observation"]
@@ -1312,6 +1354,12 @@ class EnvWorker(Worker):
                         actions,
                         stage_id,
                     )
+                    if env_output.transition.dones is not None and bool(
+                        self.train_assignment.cfg.get("rollout_continuation", False)
+                    ):
+                        self._last_train_dones[stage_id] = (
+                            env_output.transition.dones[:, -1].detach().cpu().numpy()
+                        )
                     if self.enable_online_lerobot:
                         chunk_step_data["initial_observation"] = initial_observation
                     # Delay the next observation without blocking other worker tasks.

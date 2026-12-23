@@ -258,7 +258,9 @@ class Pi0RL(EnvIO, Pi0):
                 "art_anchor_noise requires openpi.rl_mode='art', "
                 f"got {rl_cfg.rl_mode!r}."
             )
-        if rl_cfg.joint_logprob or collect_nft or collect_art:
+        noise_every_step = rl_cfg.joint_logprob or collect_nft or collect_art
+        chosen = None
+        if noise_every_step:
             chosen_per_step = torch.arange(num_steps, device=device)
             denoise_inds = chosen_per_step[None].expand(B, -1).contiguous()
         else:
@@ -269,7 +271,9 @@ class Pi0RL(EnvIO, Pi0):
             )
 
         nft_state = self._init_nft_state(collect_nft, noise, num_steps, device)
-        timesteps = rl_sampler.get_timesteps(num_steps, device)
+        timesteps_cpu = rl_sampler.get_timesteps(num_steps, "cpu")
+        timestep_values = timesteps_cpu.tolist()
+        timesteps = timesteps_cpu.to(device)
         idx_step = torch.empty(B, device=device, dtype=torch.long)
         chains = [noise]
         log_probs: list[torch.Tensor] = []
@@ -285,12 +289,11 @@ class Pi0RL(EnvIO, Pi0):
 
         for idx in range(num_steps):
             method = (
-                rl_cfg.noise_method
-                if idx == int(denoise_inds[0, idx].item())
-                else "flow_ode"
+                rl_cfg.noise_method if noise_every_step or idx == chosen else "flow_ode"
             )
-            t_val = float(timesteps[idx].item())
-            t_tensor = torch.full((B,), t_val, device=device, dtype=torch.float32)
+            t_tensor = torch.full(
+                (B,), timestep_values[idx], device=device, dtype=torch.float32
+            )
             suffix_act = self.run_suffix(
                 observation, x_t, t_tensor, kv_cache, prefix_mask
             )
@@ -307,6 +310,7 @@ class Pi0RL(EnvIO, Pi0):
                 noise_level=rl_cfg.noise_level,
                 num_steps=num_steps,
                 noise_std=noise_std,
+                timesteps=timesteps,
             )
             x_t_prev = x_t
             step_noise = torch.randn(
@@ -433,12 +437,14 @@ class Pi0RL(EnvIO, Pi0):
     ) -> torch.Tensor:
         """Integrate the deterministic flow ODE from ``x_t`` with a cached prefix."""
         batch_size = x_t.shape[0]
-        timesteps = rl_sampler.get_timesteps(self.num_steps, x_t.device)
+        timesteps_cpu = rl_sampler.get_timesteps(self.num_steps, "cpu")
+        timestep_values = timesteps_cpu.tolist()
+        timesteps = timesteps_cpu.to(x_t.device)
         idx_step = torch.empty(batch_size, device=x_t.device, dtype=torch.long)
         for idx in range(self.num_steps):
             t_tensor = torch.full(
                 (batch_size,),
-                float(timesteps[idx].item()),
+                timestep_values[idx],
                 device=x_t.device,
                 dtype=torch.float32,
             )
@@ -454,6 +460,7 @@ class Pi0RL(EnvIO, Pi0):
                 noise_method="flow_ode",
                 noise_level=0.0,
                 num_steps=self.num_steps,
+                timesteps=timesteps,
             )
         return x_t
 
@@ -630,6 +637,7 @@ class Pi0RL(EnvIO, Pi0):
                 noise_level=rl_cfg.noise_level,
                 num_steps=self.num_steps,
                 noise_std=noise_std,
+                timesteps=timesteps,
             )
             step_logprobs.append(
                 rl_sampler.gaussian_logprob(

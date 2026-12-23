@@ -221,6 +221,7 @@ class Pi0(model.BaseModel):
         image_names = [name for name in model.IMAGE_KEYS if name in obs.images]
         image_names.extend(name for name in obs.images if name not in model.IMAGE_KEYS)
         current_only_by_camera = {}
+        active_camera = None
         if self._config.short_memory:
             history_names = [
                 name
@@ -236,8 +237,31 @@ class Pi0(model.BaseModel):
                     ]
                 ).tolist()
                 current_only_by_camera = dict(zip(history_names, current_only))
+        elif (
+            not getattr(self._config, "pytorch_numerics", False)
+            and not getattr(getattr(self, "rlt_cfg", None), "use_rlt", False)
+            and image_names
+        ):
+            # An all-masked camera adds no valid tokens: its queries and keys are
+            # masked out of attention and its positions contribute nothing. Skip
+            # its vision encoder and token slots instead of paying for them.
+            # Transfer all camera decisions together.
+            active_camera = dict(
+                zip(
+                    image_names,
+                    torch.stack(
+                        [
+                            obs.image_masks[name].bool().reshape(-1).any()
+                            for name in image_names
+                        ]
+                    ).tolist(),
+                    strict=True,
+                )
+            )
         for name in image_names:
             image_mask = obs.image_masks[name]
+            if active_camera is not None and not active_camera[name]:
+                continue
             if self._config.short_memory:
                 image_tokens, _ = self.img(
                     obs.images[name],

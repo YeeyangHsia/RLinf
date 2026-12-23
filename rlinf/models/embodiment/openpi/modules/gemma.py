@@ -38,7 +38,10 @@ from . import lora
 from .lora import FeedForward as LoRAFeedForward
 from .utils import (
     _str_to_dtype,
+    apply_rope_half,
+    apply_rope_half_pair,
     gelu_glu,
+    rms_norm,
     sdpa_attention_enabled,
     torch_compile_enabled,
 )
@@ -140,10 +143,12 @@ class RMSNorm(nn.Module):
         self,
         dim: int,
         adaptive: bool = False,
+        pytorch_numerics: bool = False,
     ):
         super().__init__()
         self.dim = dim
         self.adaptive = adaptive
+        self.pytorch_numerics = pytorch_numerics
         if not self.adaptive:
             self.scale = nn.Parameter(torch.zeros(dim))
         else:
@@ -164,13 +169,10 @@ class RMSNorm(nn.Module):
             (normalized_output, gate) where gate is None for regular RMSNorm
         """
         dtype = x.dtype
-        x_float = x.float()
-        var = torch.mean(x_float**2, dim=-1, keepdim=True)
-        normed = x_float * torch.rsqrt(var + 1e-6)
+        fused = not self.pytorch_numerics
 
         if not self.adaptive:
-            scale = 1.0 + self.scale.float()
-            normed = normed * scale
+            normed = rms_norm(x, 1.0 + self.scale.float(), eps=1e-6, fused=fused)
             return normed.to(dtype), None
 
         # adaptive RMSNorm
@@ -182,6 +184,7 @@ class RMSNorm(nn.Module):
             shift = shift.unsqueeze(-2)
             gate = gate.unsqueeze(-2)
 
+        normed = rms_norm(x, None, eps=1e-6, fused=fused)
         normed = normed * (1.0 + scale.float()) + shift.float()
         return normed.to(dtype), gate.to(dtype)
 
@@ -209,6 +212,21 @@ class Embedder(nn.Module):
 
 
 # TODO: try use sdpa_attn
+def _prepare_sdpa_mask(
+    attn_mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Prepare an SDPA mask and the all-masked query rows once per forward.
+
+    SDPA requires at least one unmasked key per query. Rows without any valid
+    key fall back to uniform attention like the eager finite-mask path.
+    """
+    if attn_mask.dim() == 4:
+        attn_mask = attn_mask[:, 0:1, :, :]
+    keep = attn_mask.bool()
+    masked_rows = ~keep.any(dim=-1, keepdim=True)
+    return keep | masked_rows, masked_rows
+
+
 class Attention(nn.Module):
     """Multi-expert Grouped Query Attention with RoPE and LoRA."""
 
@@ -292,6 +310,7 @@ class Attention(nn.Module):
         positions: torch.Tensor,
         attn_mask: torch.Tensor,
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prepared_sdpa_mask: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]:
         """Multi-expert attention forward.
 
@@ -337,9 +356,11 @@ class Attention(nn.Module):
         v = torch.cat([v for v in v_parts if v is not None], dim=1)
 
         # Apply RoPE
-        rope = _apply_rope_pytorch if self.pytorch_numerics else _apply_rope
-        q = rope(q, positions=positions)
-        k = rope(k, positions=positions)
+        if self.pytorch_numerics:
+            q = _apply_rope_pytorch(q, positions=positions)
+            k = _apply_rope_pytorch(k, positions=positions)
+        else:
+            q, k = _apply_rope_pair(q, k, positions=positions)
 
         # KV cache: concatenate along sequence dim
         if kv_cache is not None:
@@ -367,21 +388,28 @@ class Attention(nn.Module):
             )
             encoded = torch.matmul(probs, value).transpose(1, 2).contiguous()
         elif sdpa_attention_enabled():
-            # Fused SDPA in (B, heads, T, H) layout with keys/values repeated per
-            # query group. Selected per accelerator via Worker.accelerator_type so
-            # rollout and training use the same attention backend.
+            # Fused SDPA in (B, heads, T, H) layout. Let SDPA expand grouped
+            # keys/values instead of materializing repeated heads. Selected per
+            # accelerator via Worker.accelerator_type so rollout and training
+            # use the same attention backend.
             q_r = q.transpose(1, 2) * (self.head_dim**-0.5)
-            k_r = k.transpose(1, 2).repeat_interleave(G, dim=1)
-            v_r = v.transpose(1, 2).repeat_interleave(G, dim=1)
-            keep = attn_mask.bool()
-            has_keys = keep.any(dim=-1, keepdim=True)
+            k_r = k.transpose(1, 2)
+            v_r = v.transpose(1, 2)
+            if prepared_sdpa_mask is None:
+                keep, masked_rows = _prepare_sdpa_mask(attn_mask)
+            else:
+                keep, masked_rows = prepared_sdpa_mask
             # The eager finite-mask path produces uniform attention for a
             # fully masked query. Zero its query and allow all keys to retain
             # that behavior, including zero query/key gradients for the row.
-            q_r = q_r.masked_fill(~has_keys, 0)
-            keep = keep | ~has_keys
+            q_r = q_r.masked_fill(masked_rows, 0)
             encoded = F.scaled_dot_product_attention(
-                q_r, k_r, v_r, attn_mask=keep, scale=1.0
+                q_r,
+                k_r,
+                v_r,
+                attn_mask=keep,
+                scale=1.0,
+                enable_gqa=G > 1,
             )
             encoded = encoded.transpose(1, 2).reshape(
                 q.shape[0], q.shape[1], K * G, self.head_dim
@@ -475,10 +503,24 @@ class Block(nn.Module):
 
         self.attn = Attention(configs, pytorch_numerics=pytorch_numerics)
         self.pre_attention_norms = nn.ModuleList(
-            [RMSNorm(c.width, adaptive=adarms[i]) for i, c in enumerate(configs)]
+            [
+                RMSNorm(
+                    c.width,
+                    adaptive=adarms[i],
+                    pytorch_numerics=pytorch_numerics,
+                )
+                for i, c in enumerate(configs)
+            ]
         )
         self.pre_ffw_norms = nn.ModuleList(
-            [RMSNorm(c.width, adaptive=adarms[i]) for i, c in enumerate(configs)]
+            [
+                RMSNorm(
+                    c.width,
+                    adaptive=adarms[i],
+                    pytorch_numerics=pytorch_numerics,
+                )
+                for i, c in enumerate(configs)
+            ]
         )
 
         # FFN: use LoRA version if lora config is present, else standard
@@ -509,6 +551,7 @@ class Block(nn.Module):
         adarms_cond: list[torch.Tensor | None],
         skip_prefix_ffn: bool = False,
         prefix_requires_grad: bool = True,
+        prepared_sdpa_mask: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]:
         """Forward pass.
 
@@ -520,6 +563,7 @@ class Block(nn.Module):
             adarms_cond: per-expert adaptive RMS norm conditioning (None = regular)
             skip_prefix_ffn: Skip expert-0 outputs after attention.
             prefix_requires_grad: Track gradients through the expert-0 FFN.
+            prepared_sdpa_mask: Prepared SDPA mask shared across blocks.
 
         Returns:
             (outputs, new_kv_cache)
@@ -537,7 +581,13 @@ class Block(nn.Module):
                 gates.append(None)
 
         # Attention
-        post_attn, kv_cache = self.attn(pre_attn, positions, attn_mask, kv_cache)
+        post_attn, kv_cache = self.attn(
+            pre_attn,
+            positions,
+            attn_mask,
+            kv_cache,
+            prepared_sdpa_mask=prepared_sdpa_mask,
+        )
         post_attn = [self.dropout(p) if p is not None else None for p in post_attn]
 
         # Gated residual for attention
@@ -592,6 +642,7 @@ class Module(nn.Module):
         super().__init__()
         self.configs = configs
         self.embed_dtype = _str_to_dtype(embed_dtype)
+        self.pytorch_numerics = pytorch_numerics
         if isinstance(adarms, bool):
             adarms = [adarms] * len(configs)
         self.adarms = list(adarms)
@@ -614,7 +665,14 @@ class Module(nn.Module):
         )
 
         self.final_norms = nn.ModuleList(
-            [RMSNorm(c.width, adaptive=self.adarms[i]) for i, c in enumerate(configs)]
+            [
+                RMSNorm(
+                    c.width,
+                    adaptive=self.adarms[i],
+                    pytorch_numerics=pytorch_numerics,
+                )
+                for i, c in enumerate(configs)
+            ]
         )
 
         self.gradient_checkpointing = use_gradient_checkpointing
@@ -656,6 +714,9 @@ class Module(nn.Module):
 
         # Expand mask: (B, T, S) -> (B, 1, T, S)
         mask = mask.unsqueeze(1)
+        prepared_sdpa_mask = None
+        if not self.pytorch_numerics and sdpa_attention_enabled():
+            prepared_sdpa_mask = _prepare_sdpa_mask(mask)
 
         xs = list(embedded)
 
@@ -690,6 +751,7 @@ class Module(nn.Module):
                     adarms_cond,
                     skip_prefix_ffn,
                     layer_prefix_grad,
+                    prepared_sdpa_mask,
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
                 )
             else:
@@ -701,6 +763,7 @@ class Module(nn.Module):
                     adarms_cond,
                     skip_prefix_ffn,
                     layer_prefix_grad,
+                    prepared_sdpa_mask,
                 )
             new_layer_kv_caches.append(new_kv)
 
@@ -742,25 +805,55 @@ def _apply_rope_pytorch(
     return x * cos + torch.cat((-right, left), dim=-1) * sin
 
 
-def _apply_rope_eager(
-    x: torch.Tensor, *, positions: torch.Tensor, max_wavelength: float = 10000.0
-) -> torch.Tensor:
-    """Apply RoPE to input tensor."""
-    head_dim = x.shape[-1]
+def _rope_sin_cos(
+    positions: torch.Tensor,
+    *,
+    head_dim: int,
+    device: torch.device,
+    max_wavelength: float = 10000.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute the shared RoPE sine/cosine tables for a query/key pair."""
     freq_exponents = (2.0 / head_dim) * torch.arange(
-        head_dim // 2, dtype=torch.float32, device=x.device
+        head_dim // 2, dtype=torch.float32, device=device
     )
     timescale = max_wavelength**freq_exponents
     radians = positions[..., None].float() / timescale[None, None, :]
     radians = radians[..., None, :]  # (B, T, 1, head_dim//2)
+    return torch.sin(radians), torch.cos(radians)
 
-    sin, cos = torch.sin(radians), torch.cos(radians)
-    x1, x2 = torch.chunk(x, 2, dim=-1)
-    res = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
-    return res.to(x.dtype)
+
+def _apply_rope_eager(
+    x: torch.Tensor, *, positions: torch.Tensor, max_wavelength: float = 10000.0
+) -> torch.Tensor:
+    """Apply RoPE to input tensor."""
+    sin, cos = _rope_sin_cos(
+        positions,
+        head_dim=x.shape[-1],
+        device=x.device,
+        max_wavelength=max_wavelength,
+    )
+    return apply_rope_half(x, cos, sin)
+
+
+def _apply_rope_pair_eager(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    *,
+    positions: torch.Tensor,
+    max_wavelength: float = 10000.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate query and key with one shared sine/cosine computation."""
+    sin, cos = _rope_sin_cos(
+        positions,
+        head_dim=q.shape[-1],
+        device=q.device,
+        max_wavelength=max_wavelength,
+    )
+    return apply_rope_half_pair(q, k, cos, sin)
 
 
 _apply_rope_compiled = torch.compile(_apply_rope_eager)
+_apply_rope_pair_compiled = torch.compile(_apply_rope_pair_eager)
 
 
 def _apply_rope(
@@ -768,6 +861,19 @@ def _apply_rope(
 ) -> torch.Tensor:
     fn = _apply_rope_compiled if torch_compile_enabled() else _apply_rope_eager
     return fn(x, positions=positions, max_wavelength=max_wavelength)
+
+
+def _apply_rope_pair(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    *,
+    positions: torch.Tensor,
+    max_wavelength: float = 10000.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    fn = (
+        _apply_rope_pair_compiled if torch_compile_enabled() else _apply_rope_pair_eager
+    )
+    return fn(q, k, positions=positions, max_wavelength=max_wavelength)
 
 
 def _fused_gated_residual_eager(x, y, gate):

@@ -3,15 +3,16 @@ Profiling 性能剖析
 
 RLinf 提供两种互补的性能理解工具，面向不同层次：
 
-- **GPU Profiling**\ （``cluster.profiling``）：对\ *单个*\ worker 进程的低层系统级 profiling。它用特定后端的 profiler（``nsys``/``rocprof-sys``）包装指定的 worker group，采集 CUDA kernel、显存流量、NVTX range 和 CPU 活动。用于回答“某个 GPU/进程逐个 kernel 在做什么？”。
+- **GPU Profiling**\ （``cluster.profiling``）：对\ *单个*\ worker 进程的低层系统级 profiling。它用特定后端的 profiler（``nsys``、``rocprof-sys``，昇腾上是 ``torch_npu``）采集指定 worker group 的 kernel、显存流量、标注区间和 CPU 活动。用于回答“某个 GPU/进程逐个 kernel 在做什么？”。
 - **Tracing**\ （``cluster.tracer``）：\ *跨所有 worker 和 runner*\ 的 RLinf 自身计时区间的高层时间线——step、阶段，以及生成、训练与环境交互等 worker RPC。开销极低，用于回答“各 worker 的阶段如何重叠、关键路径在哪？”。见下文 `Tracing`_。
 
 两者相互独立，可同时开启。本页其余部分介绍 GPU Profiling；Tracing 见文末。
 
-RLinf 支持使用特定 profiling 工具包装指定的 worker group。通过必填字段 ``backend`` 来选择后端：
+RLinf 用特定后端的 profiler 采集指定 worker group。通过必填字段 ``backend`` 选择后端：
 
 - ``nsight`` — NVIDIA Nsight Systems（``nsys profile``）
 - ``rocprof_sys`` — AMD ROCm Systems Profiler（``rocprof-sys-python``）
+- ``msprof`` — 昇腾 NPU（在每个 worker 进程内运行 ``torch_npu`` profiler）
 
 所有后端共享相同的公共字段（``enabled``、``worker_groups``、``steps``、``output_dir``）。后端专属选项各自独立。
 
@@ -28,7 +29,7 @@ RLinf 支持使用特定 profiling 工具包装指定的 worker group。通过�
      - weight_syncer/patch_syncer@weight_syncer
      - profile/default@cluster.profiling
 
-对应的配置文件是 ``examples/embodiment/config/profile/default.yaml``。如需切换后端，在主 YAML 或 Hydra CLI 中覆盖 ``cluster.profiling.backend`` 即可（详见下方各后端专属章节）。
+对应的配置文件是 ``examples/embodiment/config/profile/default.yaml``。昇腾 NPU 节点改用 ``profile/msprof@cluster.profiling``，配置文件是 ``examples/embodiment/config/profile/msprof.yaml``。两个 preset 都只是起点，按下方各后端章节调整 ``worker_groups`` 和后端选项。
 
 
 公共字段
@@ -365,6 +366,49 @@ RLinf 会把每个匹配 worker 的 Python 解释器包装成：
 RLinf 会自动从 ``output_dir`` 推导 ``ROCPROFSYS_OUTPUT_PATH`` 和 ``ROCPROFSYS_OUTPUT_PREFIX``；``env`` 中显式设置的值优先级更高。
 
 
+昇腾 NPU（``backend: msprof``）
+--------------------------------
+
+在昇腾 NPU 节点上，profiler 在每个 worker 进程内通过 ``torch_npu`` 采集 CANN 数据：AI Core 与 AI CPU 算子、ACL 和 runtime 调用、内存拷贝以及 HCCL 通信。worker 的启动命令不做包装，采哪些 worker group、采哪几步、输出到哪，仍由公共字段决定。
+
+最小配置
+~~~~~~~~~~~~~~~~~~
+
+.. code-block:: yaml
+
+   cluster:
+     profiling:
+       backend: msprof
+       enabled: true
+       worker_groups: [ActorGroup, RolloutGroup]
+       steps: [0]
+       level: "1"
+       output_dir: ${runner.logger.log_path}/profiling
+
+后端选项
+~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 20 60
+
+   * - 字段
+     - 默认值
+     - 说明
+   * - ``level``
+     - ``"1"``
+     - CANN profiler 等级：``none``、``0``、``1`` 或 ``2``。``1`` 增加 AI Core 流水利用率，``2`` 采集更完整的 CANN 指标；等级越高，耗时和磁盘占用越大。
+   * - ``l2_cache``
+     - ``false``
+     - 是否采集 L2 cache 采样。开启后开销更高。
+
+每个被 profile 的 worker 会在 ``output_dir`` 下写一个 ``<worker>_<pid>_step<step>_<timestamp>_ascend_pt`` 目录。把 ``output_dir`` 设为 ``${runner.logger.log_path}/profiling``，产物就会落在本次运行的日志目录里。CANN 只接受字母、数字和 ``._~ /-``，其它字符（例如时间戳目录里的冒号）会被替换成 ``-``。用 MindStudio Insight 打开该目录即可查看时间线和逐算子统计。
+
+.. note::
+
+   采集窗口关闭后才导出，也就是最后一个被 profile 的 step 结束时同步执行，会拖慢该 step 的收尾。第一轮先用 ``level: "1"``、只选一个 worker group、只采一步。第一个 step 还包含模型初始化和编译，想拿稳态数据就采后面的 step。
+
+
 推荐使用方式
 ------------------------------
 
@@ -391,6 +435,12 @@ AMD 第一轮定位：
 
 - 确认 ``rocprof-sys-python`` 已经在每个 worker 环境的 ``PATH`` 中。
 - 运行结束后检查 ``output_dir`` 下的 ``.json`` 或二进制 trace 文件。
+
+昇腾第一轮定位：
+
+- 用 ``profile/msprof@cluster.profiling``，或上面的最小配置。
+- 第一次只 profile ``ActorGroup``，``level`` 用 ``"1"``。
+- 选第一个 step 之后的 step，避开模型初始化和编译。
 
 
 Tracing
