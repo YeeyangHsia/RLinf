@@ -10105,3 +10105,84 @@ def test_openpi_vision_reject_bad_features_and_disable(monkeypatch):
     refs = torch.tensor([[4, 0, 0, i, 256] for i in range(32)])
     assert ex.fetch(model, obs, refs) is None
     assert not ex.enabled and not ex.consumed
+
+
+def test_openpi_calibrated_seed_manifest_and_runtime(monkeypatch, tmp_path):
+    from rlinf.models.embodiment.openpi import calibrated_init as ci
+
+    cfg = SimpleNamespace(
+        add_value_head=True,
+        train_expert_only=True,
+        is_nft=False,
+        config_name="pi05_libero",
+        rl_mode="default",
+    )
+    monkeypatch.setattr(ci, "_file_id", lambda path: ci.FILE_ID)
+    monkeypatch.setattr(ci, "_state", lambda: ci._load(42)["entry_sha"])
+    monkeypatch.setattr(torch, "initial_seed", lambda: 42)
+    source = tmp_path / "model.safetensors"
+    monkeypatch.setattr(ci, "SOURCE", None)
+    assert ci.CalibratedInit.select(source, None, cfg) is None
+    monkeypatch.setattr(ci, "SOURCE", source.resolve())
+    assert ci.CalibratedInit.select(tmp_path / "other", None, cfg) is None
+    assert ci.CalibratedInit.select(ci.SOURCE, None, cfg) is not None
+    assert ci.CalibratedInit.select(None, None, cfg) is None
+    assert ci.CalibratedInit.select(ci.SOURCE, "full", cfg) is None
+    monkeypatch.setattr(ci, "_state", lambda: "bad")
+    assert ci.CalibratedInit.select(ci.SOURCE, None, cfg) is None
+    monkeypatch.setattr(torch, "initial_seed", lambda: 1000)
+    assert ci.CalibratedInit.select(ci.SOURCE, None, cfg) is None
+    monkeypatch.setitem(ci.PINS, 42, "changed")
+    with pytest.raises(RuntimeError, match="file changed"):
+        ci._load(42)
+
+
+def test_openpi_calibrated_init_reject_incomplete_coverage():
+    from rlinf.models.embodiment.openpi.calibrated_init import CalibratedInit
+
+    ci = CalibratedInit({"extra": {"value_head.weight": "sample"}})
+    ci.names = {"backbone.weight"}
+    m = SimpleNamespace(
+        state_dict=lambda: {"backbone.weight": None, "value_head.weight": None}
+    )
+    for missing, unexpected in (
+        (["backbone.weight"], []),
+        (["value_head.weight"], ["extra"]),
+        ([], []),
+    ):
+        with pytest.raises(RuntimeError, match="fully populate"):
+            ci.check_loaded(m, missing, unexpected)
+        assert not ci.loaded
+    ci.check_loaded(m, ["value_head.weight"], [])
+    assert ci.loaded
+
+
+def test_openpi_calibrated_init_reject_invalid_input():
+    from rlinf.models.embodiment.openpi import calibrated_init as ci
+
+    entry = ci._state()
+    verify = ci.CalibratedInit({"entry_sha": entry, "config": "wrong"})
+    with pytest.raises(ValueError, match="input or RNG"):
+        verify.build(None, None)
+    assert ci._state() == entry
+
+
+def test_openpi_calibrated_init_reject_value_change(monkeypatch):
+    from rlinf.models.embodiment.openpi import calibrated_init as ci
+
+    monkeypatch.setattr(ci, "_file_id", lambda path: ci.FILE_ID)
+    verify = ci.CalibratedInit(
+        {
+            "end_sha": ci._state(),
+            "tensors": 1,
+            "elements": 2,
+            "bytes": 8,
+            "extra": {"weight": "unexpected"},
+        }
+    )
+    m = SimpleNamespace(state_dict=lambda: {"weight": torch.zeros(2)})
+    with pytest.raises(RuntimeError, match="load or final CPU RNG"):
+        verify.finish(m)
+    verify.loaded = True
+    with pytest.raises(RuntimeError, match="Value head differs"):
+        verify.finish(m)

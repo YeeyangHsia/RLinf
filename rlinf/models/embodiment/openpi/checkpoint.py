@@ -241,7 +241,7 @@ def _load_safetensors_state_dict(safetensors_path: pathlib.Path) -> dict:
     return state_dict
 
 
-def load_base_safetensors(model, safetensors_path) -> None:
+def load_base_safetensors(model, safetensors_path, *, init_check=None) -> None:
     """Load single-file or indexed shards in new or legacy OpenPI layouts."""
     safetensors_path = pathlib.Path(safetensors_path)
     state_dict = _convert_official_openpi_keys(
@@ -250,6 +250,8 @@ def load_base_safetensors(model, safetensors_path) -> None:
     )
     incompatible = model.load_state_dict(state_dict, strict=False)
     unexpected = list(incompatible.unexpected_keys)
+    if init_check is not None:
+        init_check.check_loaded(model, incompatible.missing_keys, unexpected)
     if not hasattr(model, "value_head"):
         unused_value_keys = [key for key in unexpected if key.startswith("value_head.")]
         if unused_value_keys:

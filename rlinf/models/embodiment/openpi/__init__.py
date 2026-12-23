@@ -54,6 +54,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     from rlinf.models.embodiment.openpi.pi0 import Pi0
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 
+    init_check = None
     model_cfg = cfg.openpi
     set_torch_compile(
         bool(OmegaConf.select(model_cfg, "torch_compile", default=True))
@@ -225,8 +226,17 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             rl_mode=str(OmegaConf.select(model_cfg, "rl_mode", default="default")),
             config_name=config_name,
         )
+        if OmegaConf.select(model_cfg, "calibrated_init", default=False) is True:
+            from rlinf.models.embodiment.openpi.calibrated_init import CalibratedInit
+
+            init_check = CalibratedInit.select(
+                safetensors_path, full_weights_path, rl_cfg
+            )
+            if init_check is None:
+                logger.warning("Pi0 init fallback to original constructor")
         model = Pi0RL(
             pi0_config,
+            _calibration=init_check,
             **runtime,
             rl_cfg=rl_cfg,
             config_name=config_name,
@@ -300,12 +310,17 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             and bool(OmegaConf.select(model_cfg, "use_rlt", default=False)),
         )
     elif safetensors_path is not None:
-        load_base_safetensors(model, safetensors_path)
+        if init_check is None:
+            load_base_safetensors(model, safetensors_path)
+        else:
+            load_base_safetensors(model, safetensors_path, init_check=init_check)
 
     _freeze_after_load(model, task)
     _apply_openpi_param_dtypes(model, target_dtype)
 
     _install_env_ios(model, cfg)
+    if init_check is not None:
+        init_check.finish(model)
 
     n_params = sum(param.numel() for param in model.parameters())
     source = full_weights_path if full_weights_path is not None else safetensors_path

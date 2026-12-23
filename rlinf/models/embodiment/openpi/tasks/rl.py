@@ -162,15 +162,19 @@ class Pi0RL(EnvIO, Pi0):
         rl_cfg: Pi0RLConfig,
         config_name: str = "",
         state_indices: Sequence[int] | None = None,
+        _calibration: Any = None,
     ):
-        super().__init__(
-            config,
-            num_steps=num_steps,
-            action_env_dim=action_env_dim,
-            action_chunk=action_chunk,
-            config_name=config_name or rl_cfg.config_name,
-            state_indices=state_indices,
-        )
+        kwargs = {
+            "num_steps": num_steps,
+            "action_env_dim": action_env_dim,
+            "action_chunk": action_chunk,
+            "config_name": config_name or rl_cfg.config_name,
+            "state_indices": state_indices,
+        }
+        if _calibration is None:
+            super().__init__(config, **kwargs)
+        else:
+            _calibration.build(self, super().__init__, config, **kwargs)
         self.model_action_dim = self.action_dim
         self.rl_cfg = rl_cfg
         self.vision_exchange = None
