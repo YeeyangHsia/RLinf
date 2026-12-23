@@ -498,6 +498,22 @@ class Pi0(model.BaseModel):
         )
         return outputs[0], prefix_mask, kv_cache
 
+    def _suffix_inputs(self, observation, x_t, t_tensor, prefix_mask):
+        """Build the step-dependent inputs separately from the action transformer."""
+        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+            observation, x_t, t_tensor
+        )
+        suffix_len = suffix_tokens.shape[1]
+        suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+        prefix_to_suffix_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_len)
+        full_attn_mask = torch.cat([prefix_to_suffix_mask, suffix_attn_mask], dim=-1)
+        suffix_positions = (
+            torch.sum(prefix_mask, dim=-1)[:, None]
+            + torch.cumsum(suffix_mask.int(), dim=-1)
+            - 1
+        )
+        return suffix_tokens, suffix_positions, full_attn_mask, adarms_cond
+
     def run_suffix(
         self,
         observation: model.Observation,
@@ -511,17 +527,8 @@ class Pi0(model.BaseModel):
         Returns the action-expert hidden states sliced to the last
         ``action_horizon`` positions: (B, action_horizon, action_expert_width).
         """
-        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-            observation, x_t, t_tensor
-        )
-        suffix_len = suffix_tokens.shape[1]
-        suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-        prefix_to_suffix_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_len)
-        full_attn_mask = torch.cat([prefix_to_suffix_mask, suffix_attn_mask], dim=-1)
-        suffix_positions = (
-            torch.sum(prefix_mask, dim=-1)[:, None]
-            + torch.cumsum(suffix_mask.int(), dim=-1)
-            - 1
+        suffix_tokens, suffix_positions, full_attn_mask, adarms_cond = (
+            self._suffix_inputs(observation, x_t, t_tensor, prefix_mask)
         )
         outputs, _ = self.llm(
             [None, suffix_tokens],

@@ -73,6 +73,7 @@ class MultiStepRolloutWorker(Worker):
     _model_env_names: frozenset[str] = frozenset()
     _evaluate_task: asyncio.Task | None = None
     _reuse_bootstrap = False
+    _rollout_suffix_graph = False
     _reuse_failed = False
     _reuse_checked: tuple[int, int] | None = None
 
@@ -132,6 +133,11 @@ class MultiStepRolloutWorker(Worker):
         )
         self._reuse_bootstrap = (
             self.cfg.rollout.get("reuse_current_openpi_value", False) is True
+            and self.cfg.rollout.get("pipeline_stage_num", 1) == 1
+            and self.model_cfg.get("model_type") == SupportedModel.OPENPI.value
+        )
+        self._rollout_suffix_graph = (
+            self.cfg.rollout.get("openpi_suffix_graph", False) is True
             and self.cfg.rollout.get("pipeline_stage_num", 1) == 1
             and self.model_cfg.get("model_type") == SupportedModel.OPENPI.value
         )
@@ -783,6 +789,23 @@ class MultiStepRolloutWorker(Worker):
                 intervene_requested=request.intervene_flags,
                 expert_model=self.expert_model,
             )
+        if (
+            self._rollout_suffix_graph
+            and mode == "train"
+            and not self.enable_dagger
+            and not self.enable_prefix
+            and not self.enable_rlt
+            and not request.is_last
+            and len(request.sources) == 1
+            and request.sources[0].size == 32
+            and request.sources[0].offset == 0
+            and request.sources[0].key.stage_id == 0
+        ):
+            key = request.sources[0].key
+            policy_kwargs = {
+                **(policy_kwargs or {}),
+                "suffix_request": (key.step_id, key.chunk_id, int(self.version)),
+            }
         return self.predict(
             request.obs,
             mode=mode,

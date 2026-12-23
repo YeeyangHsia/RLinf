@@ -9934,3 +9934,81 @@ def test_openpi_byte_domain_default_off_and_float_passthrough():
     batch = {"image": {"rgb": torch.zeros(1, 2)}}
     assert Pi0RL._rl_observation(model, batch, "rollout") is batch
     assert not hasattr(model, "_byte_rgb_verified")
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["exact", "signed_zero", "one_ulp", "nonfinite", "shape", "dtype", "failure"],
+)
+def test_openpi_suffix_replay_guard(mode):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    ref = torch.zeros(32, 10, 8)
+    candidate = ref.clone()
+    if mode == "signed_zero":
+        candidate[1, 0, 0] = -0.0
+    if mode == "one_ulp":
+        candidate[0, 1, 2] = torch.nextafter(torch.tensor(1.0), torch.tensor(2.0))
+        ref[0, 1, 2] = 1
+    if mode == "nonfinite":
+        candidate[2, 0, 0] = float("inf")
+    if mode == "shape":
+        candidate = candidate[:16]
+    if mode == "dtype":
+        candidate = candidate.double()
+    graph = SimpleNamespace(validated_step=None, run=Mock(return_value=candidate))
+    if mode == "failure":
+        graph.run.side_effect = RuntimeError("simulated replay failure")
+    model = SimpleNamespace(
+        _suffix_graphs={533: graph},
+        _suffix_disabled=False,
+        run_suffix=Mock(return_value=ref),
+        num_steps=5,
+        _same_suffix=Pi0RL._same_suffix,
+    )
+    mask = torch.ones((32, 533), dtype=torch.bool)
+    for i in range(5):
+        out = Pi0RL._graph_suffix(model, (2, 0, 2), None, None, None, None, mask, i)
+        if mode != "exact":
+            assert (
+                model._suffix_disabled and graph.validated_step is None and out is ref
+            )
+            return
+        assert out is candidate and not model._suffix_disabled
+        assert graph.validated_step == ((2, 2) if i == 4 else None)
+    assert model.run_suffix.call_count == 5
+    Pi0RL._graph_suffix(model, (2, 1, 2), None, None, None, None, mask, 0)
+    assert model.run_suffix.call_count == 5
+    Pi0RL._graph_suffix(model, (3, 0, 2), None, None, None, None, mask, 0)
+    assert model.run_suffix.call_count == 6
+
+
+def test_openpi_suffix_invalidates_both_widths_and_rechecks_after_sync():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    p = torch.tensor([1.0])
+    graphs = [
+        SimpleNamespace(
+            addresses=(p.data_ptr(),), manager=Mock(), validated_step=(0, 0)
+        )
+        for _ in range(2)
+    ]
+    model = SimpleNamespace(
+        parameters=lambda: [p], _suffix_graphs={532: graphs[0], 533: graphs[1]}
+    )
+    p.add_(1)
+    Pi0RL._invalidate_suffix_graphs(model)
+    assert len(model._suffix_graphs) == 2 and all(
+        g.validated_step is None for g in graphs
+    )
+    p = p.clone()
+    Pi0RL._invalidate_suffix_graphs(model)
+    assert not model._suffix_graphs
+    for g in graphs:
+        g.manager.destroy.assert_called_once_with()

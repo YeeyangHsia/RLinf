@@ -27,6 +27,7 @@ from __future__ import annotations
 import dataclasses
 import math
 from collections.abc import Sequence
+from contextvars import ContextVar
 from typing import Literal
 
 import torch
@@ -47,6 +48,10 @@ from .utils import (
 )
 
 PALIGEMMA_VOCAB_SIZE = 257_152
+
+# Scoped to the capture callback, including graph warm-up. Policy training
+# and the eager parity reference always use ordinary SDPA.
+capture_action_attention = ContextVar("capture_action_attention", default=False)
 
 
 @dataclasses.dataclass
@@ -413,14 +418,32 @@ class Attention(nn.Module):
             # fully masked query. Zero its query and allow all keys to retain
             # that behavior, including zero query/key gradients for the row.
             q_r = q_r.masked_fill(masked_rows, 0)
-            encoded = F.scaled_dot_product_attention(
-                q_r,
-                k_r,
-                v_r,
-                attn_mask=keep,
-                scale=1.0,
-                enable_gqa=G > 1,
-            )
+            if capture_action_attention.get():
+                # The default SDPA path starts a separate mask stream. Keep the
+                # auxiliary stream joined to the capture stream and invert the keep mask.
+                import torch_npu
+
+                encoded = torch_npu.npu_fusion_attention(
+                    q_r,
+                    k_r,
+                    v_r,
+                    self.num_heads,
+                    "BNSD",
+                    atten_mask=~keep,
+                    scale=1.0,
+                    keep_prob=1.0,
+                    gen_mask_parallel=True,
+                    sync=True,
+                )[0]
+            else:
+                encoded = F.scaled_dot_product_attention(
+                    q_r,
+                    k_r,
+                    v_r,
+                    attn_mask=keep,
+                    scale=1.0,
+                    enable_gqa=G > 1,
+                )
             encoded = encoded.transpose(1, 2).reshape(
                 q.shape[0], q.shape[1], K * G, self.head_dim
             )
@@ -707,6 +730,7 @@ class Module(nn.Module):
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
         return_prefix: bool = True,
         prefix_requires_grad: bool = True,
+        prepared_rope: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]:
         """Full transformer forward pass.
 
@@ -733,8 +757,11 @@ class Module(nn.Module):
 
         # Positions are identical across layers, but not across forwards.
         # Keep the compiled and PyTorch-compatible rotation paths unchanged.
-        prepared_rope = None
-        if not self.pytorch_numerics and not torch_compile_enabled():
+        if (
+            prepared_rope is None
+            and not self.pytorch_numerics
+            and not torch_compile_enabled()
+        ):
             prepared_rope = _rope_sin_cos(
                 positions, head_dim=self.configs[0].head_dim, device=positions.device
             )

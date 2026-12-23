@@ -34,6 +34,7 @@ from rlinf.models.embodiment.openpi.pi0 import Pi0
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.sampling import rl_sampler
 from rlinf.models.embodiment.openpi.transforms.env import repack_env_obs
+from rlinf.utils.logging import get_logger
 
 
 @dataclasses.dataclass(frozen=True)
@@ -71,6 +72,82 @@ class Pi0RLConfig:
             )
 
 
+class _SuffixReplay:
+    """One static pi0.5 action-expert graph. Random draws and the SDE remain eager."""
+
+    def __init__(self, model, inputs):
+        from rlinf.utils.cuda_graph import (
+            CUDAGraphManager,
+            GraphCaptureSpec,
+            clone_tensor_tree,
+        )
+
+        self.model = model
+        self.manager = CUDAGraphManager(
+            device=inputs["actions"].device, create_graph_pool=False
+        )
+        self.addresses = tuple(p.data_ptr() for p in model.parameters())
+        self.validated_step = None
+        self.shape = inputs["mask"].shape
+        static = self._prepare(**inputs, index=0)
+
+        def forward(data):
+            outputs, _ = model.llm(
+                [None, data["tokens"]],
+                positions=data["positions"],
+                mask=data["mask"],
+                kv_cache=data["kv"],
+                adarms_cond=[None, data["cond"]],
+                prepared_rope=data["rope"],
+            )
+            return {"hidden": outputs[1][:, -model.action_horizon :].float()}
+
+        token = gemma.capture_action_attention.set(True)
+        stream = torch.npu.current_stream()
+        try:
+            self.spec = self.manager.capture(
+                GraphCaptureSpec(
+                    name="pi05_suffix",
+                    func=forward,
+                    inputs=clone_tensor_tree(static),
+                    external_inputs=set(static),
+                    warmup_iters=2,
+                ),
+                use_shared_pool=False,
+            )
+        finally:
+            gemma.capture_action_attention.reset(token)
+            torch.npu.set_stream(stream)
+        get_logger().info("Suffix graph captured batch=%d width=%d", *self.shape)
+
+    def _prepare(self, actions, time, kv, mask, index):
+        # pi0.5 conditions on state via the prefix. Across iterations only
+        # the noisy action tokens and the adaptive time embedding change.
+        if index == 0:
+            tokens, positions, attention, cond = self.model._suffix_inputs(
+                None, actions, time, mask
+            )
+            rope = gemma._rope_sin_cos(
+                positions,
+                head_dim=self.model.llm.configs[0].head_dim,
+                device=positions.device,
+            )
+            return {
+                "tokens": tokens,
+                "cond": cond,
+                "mask": attention,
+                "kv": kv,
+                "positions": positions,
+                "rope": rope,
+            }
+        tokens, _, _, cond = self.model.embed_suffix(None, actions, time)
+        return {"tokens": tokens, "cond": cond}
+
+    def run(self, actions, time, kv, mask, index):
+        inputs = self._prepare(actions, time, kv, mask, index)
+        return self.manager.replay("pi05_suffix", inputs)["hidden"].clone()
+
+
 class Pi0RL(EnvIO, Pi0):
     """Flow RL (PPO / GRPO / NFT / ART) inheriting vendored Pi0."""
 
@@ -96,6 +173,8 @@ class Pi0RL(EnvIO, Pi0):
         self.model_action_dim = self.action_dim
         self.rl_cfg = rl_cfg
         self.global_step = 0
+        self._suffix_graphs = {}
+        self._suffix_disabled = False
         paligemma_width = gemma.get_config(config.paligemma_variant).width
         action_expert_width = gemma.get_config(config.action_expert_variant).width
 
@@ -160,6 +239,66 @@ class Pi0RL(EnvIO, Pi0):
 
     def set_global_step(self, global_step: int) -> None:
         self.global_step = int(global_step)
+        self._invalidate_suffix_graphs()
+
+    def _invalidate_suffix_graphs(self):
+        """Recheck values after any step or sync. Rebuild if tensor storage moved."""
+        if not self._suffix_graphs:
+            return
+        current = tuple(p.data_ptr() for p in self.parameters())
+        for width, graph in list(self._suffix_graphs.items()):
+            if current != graph.addresses:
+                graph.manager.destroy()
+                del self._suffix_graphs[width]
+                get_logger().info("Suffix storage replaced width=%d", width)
+            else:
+                graph.validated_step = None
+
+    @staticmethod
+    def _same_suffix(a, b):
+        if a.shape != b.shape or a.dtype != torch.float32 or b.dtype != a.dtype:
+            return False
+        left = a.detach().cpu().contiguous()
+        right = b.detach().cpu().contiguous()
+        return bool(torch.isfinite(left).all()) and torch.equal(
+            left.view(torch.int32), right.view(torch.int32)
+        )
+
+    def _graph_suffix(self, metadata, observation, actions, time, kv, mask, index):
+        """Replay only the action expert, keeping all sampling and noise draws eager."""
+        step, chunk, version = metadata
+        width = mask.shape[1]
+        tag = f"step={step} chunk={chunk} version={version} width={width}"
+        graph = self._suffix_graphs.get(width)
+        reference = None
+        try:
+            if graph is None:
+                graph = _SuffixReplay(
+                    self, {"actions": actions, "time": time, "kv": kv, "mask": mask}
+                )
+                self._suffix_graphs[width] = graph
+            result = graph.run(actions, time, kv, mask, index)
+            check = graph.validated_step != (step, version)
+            if check:
+                reference = self.run_suffix(observation, actions, time, kv, mask)
+                if not self._same_suffix(reference, result):
+                    raise ValueError("non-finite or unequal hidden states")
+            if index == self.num_steps - 1:
+                graph.validated_step = (step, version)
+                get_logger().info(
+                    "Suffix verified replay %s checked=%s iterations=%d rows=%d",
+                    tag,
+                    check,
+                    self.num_steps,
+                    mask.shape[0],
+                )
+            return result
+        except Exception:
+            self._suffix_disabled = True
+            get_logger().exception("Suffix graph rejected %s iteration=%d", tag, index)
+            if reference is not None:
+                return reference
+            return self.run_suffix(observation, actions, time, kv, mask)
 
     def _build_prefix_cache_for_actor(self, observation: Observation):
         """Prefix KV for actor recompute.
@@ -194,8 +333,6 @@ class Pi0RL(EnvIO, Pi0):
         moved = {key: x.to(self.device) for key, x in images.items()}
         candidate = self._observation_dict_to_device({**processed, "image": moved})
         if verified is None:
-            from rlinf.utils.logging import get_logger
-
             # Observation.from_dict normalizes in place in the image mapping.
             # Use separate dicts even when the two paths share host tensors.
             reference = self._observation_dict_to_device(
@@ -250,6 +387,7 @@ class Pi0RL(EnvIO, Pi0):
         **kwargs,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Sample action chunks; ``art_anchor_noise`` adds ``art_anchor`` in ART train mode."""
+        suffix_request = kwargs.pop("suffix_request", None)
         del kwargs
         io_spec = self._env_io(env_name)
         repack_name = self.config_name if io_spec is None else io_spec.config_name
@@ -278,6 +416,7 @@ class Pi0RL(EnvIO, Pi0):
             compute_values=compute_values,
             art_anchor_noise=art_anchor_noise,
             env_name=env_name,
+            suffix_request=suffix_request,
         )
         # Match OpenPI: stash raw env obs so the actor can re-transform.
         result["forward_inputs"].update(_clone_replay_obs(repacked))
@@ -292,6 +431,7 @@ class Pi0RL(EnvIO, Pi0):
         compute_values: bool,
         art_anchor_noise: torch.Tensor | None = None,
         env_name: str | None = None,
+        suffix_request: tuple[int, int, int] | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         rl_cfg = self.rl_cfg
         device = self.device
@@ -354,6 +494,22 @@ class Pi0RL(EnvIO, Pi0):
                 )
             )
 
+        use_suffix_graph = (
+            suffix_request is not None
+            and not self.training
+            and not torch.is_grad_enabled()
+            and device.type == "npu"
+            and self._config.pi05
+            and rl_cfg.rl_mode == "default"
+            and not rl_cfg.is_nft
+            and not rl_cfg.joint_logprob
+            and rl_cfg.noise_method == "flow_sde"
+            and num_steps == 5
+            and B == 32
+            and self.action_horizon == 10
+            and self.model_action_dim == 32
+            and prefix_mask.shape[1] in (532, 533)
+        )
         for idx in range(num_steps):
             method = (
                 rl_cfg.noise_method if noise_every_step or idx == chosen else "flow_ode"
@@ -361,9 +517,20 @@ class Pi0RL(EnvIO, Pi0):
             t_tensor = torch.full(
                 (B,), timestep_values[idx], device=device, dtype=torch.float32
             )
-            suffix_act = self.run_suffix(
-                observation, x_t, t_tensor, kv_cache, prefix_mask
-            )
+            if use_suffix_graph and not self._suffix_disabled:
+                suffix_act = self._graph_suffix(
+                    suffix_request,
+                    observation,
+                    x_t,
+                    t_tensor,
+                    kv_cache,
+                    prefix_mask,
+                    idx,
+                )
+            else:
+                suffix_act = self.run_suffix(
+                    observation, x_t, t_tensor, kv_cache, prefix_mask
+                )
             v_t = self.velocity_from_suffix(suffix_act).to(torch.float32)
             noise_std = None
             if method == "flow_noise":
