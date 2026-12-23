@@ -9887,3 +9887,50 @@ def test_openpi_reuses_rotary_tables_within_one_forward(monkeypatch, checkpoint)
     for got, want in zip(gradients, expected, strict=True):
         torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
     assert calls == [5, 3, 8]
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_openpi_byte_domain_and_full_batch(mismatch):
+    from types import SimpleNamespace
+
+    from rlinf.models.embodiment.openpi.modules.model import Observation
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    calls = []
+
+    def convert(batch):
+        obs = Observation.from_dict(batch)
+        calls.append(1)
+        if len(calls) == 1 and mismatch:
+            obs.images["wrist"][-1, -1] = 3
+        return obs
+
+    model = SimpleNamespace(
+        device=torch.device("cpu"), _observation_dict_to_device=convert
+    )
+    for n in [0, 1]:
+        image = torch.arange(256).to(torch.uint8).view(32, 8)
+        batch = {
+            "image": {"rgb": image, "wrist": image},
+            "image_mask": {},
+            "state": torch.zeros(32, 7),
+        }
+        obs = Pi0RL._rl_observation(model, batch, "actor")
+        assert model._byte_rgb_verified is (not mismatch)
+        assert len(calls) == 2 + n
+        assert torch.equal(obs.images["wrist"], image.float() / 255.0 * 2.0 - 1.0)
+        assert image.dtype == torch.uint8
+        if not n:
+            assert batch["image"]["rgb"].dtype == torch.uint8
+
+
+def test_openpi_byte_domain_default_off_and_float_passthrough():
+    from types import SimpleNamespace
+
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL, Pi0RLConfig
+
+    assert not Pi0RLConfig().device_image_normalization
+    model = SimpleNamespace(_observation_dict_to_device=lambda x: x)
+    batch = {"image": {"rgb": torch.zeros(1, 2)}}
+    assert Pi0RL._rl_observation(model, batch, "rollout") is batch
+    assert not hasattr(model, "_byte_rgb_verified")

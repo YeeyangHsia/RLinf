@@ -55,6 +55,7 @@ class Pi0RLConfig:
     is_nft: bool = False
     rl_mode: str = "default"
     config_name: str = ""
+    device_image_normalization: bool = False
 
     def __post_init__(self) -> None:
         if self.rl_mode not in {"default", "art"}:
@@ -175,6 +176,66 @@ class Pi0RL(EnvIO, Pi0):
                 return self.build_prefix_cache(observation)
         return self.build_prefix_cache(observation)
 
+    def _rl_observation(self, processed, role):
+        """Move byte images first, checking each process against the CPU path."""
+        verified = getattr(self, "_byte_rgb_verified", None)
+        images = processed["image"]
+        if (
+            verified is False
+            or not images
+            or not all(
+                isinstance(x, torch.Tensor)
+                and x.device.type == "cpu"
+                and x.dtype == torch.uint8
+                for x in images.values()
+            )
+        ):
+            return self._observation_dict_to_device(processed)
+        moved = {key: x.to(self.device) for key, x in images.items()}
+        candidate = self._observation_dict_to_device({**processed, "image": moved})
+        if verified is None:
+            from rlinf.utils.logging import get_logger
+
+            # Observation.from_dict normalizes in place in the image mapping.
+            # Use separate dicts even when the two paths share host tensors.
+            reference = self._observation_dict_to_device(
+                {**processed, "image": images.copy()}
+            )
+            values = torch.arange(256).to(torch.uint8)
+
+            def normalize(x):
+                return Observation.from_dict(
+                    {"image": {"rgb": x}, "image_mask": {}, "state": processed["state"]}
+                ).images["rgb"]
+
+            def same_bits(x, y):
+                return (
+                    x.dtype == y.dtype == torch.float32
+                    and x.shape == y.shape
+                    and np.array_equal(
+                        x.detach().cpu().numpy().view(np.uint32),
+                        y.detach().cpu().numpy().view(np.uint32),
+                    )
+                )
+
+            domain = same_bits(normalize(values), normalize(values.to(self.device)))
+            batch = all(
+                same_bits(candidate.images[k], reference.images[k]) for k in images
+            )
+            self._byte_rgb_verified = domain and batch
+            get_logger().info(
+                "Byte RGB verification role=%s domain256=%s first_batch=%s cameras=%d rows=%d elements=%d",
+                role,
+                domain,
+                batch,
+                len(images),
+                next(iter(images.values())).shape[0],
+                sum(x.numel() for x in images.values()),
+            )
+            if not self._byte_rgb_verified:
+                return reference
+        return candidate
+
     @torch.no_grad()
     def predict_action_batch(
         self,
@@ -197,9 +258,15 @@ class Pi0RL(EnvIO, Pi0):
             env_obs,
             select_state=self._select_configured_state,
         )
-        observation = self._observation_dict_to_device(
-            self.input_transform(repacked, transpose=False, env_name=env_name)
-        )
+        processed = self.input_transform(repacked, transpose=False, env_name=env_name)
+        if (
+            mode == "train"
+            and self.rl_cfg.device_image_normalization
+            and self.device.type == "npu"
+        ):
+            observation = self._rl_observation(processed, "rollout")
+        else:
+            observation = self._observation_dict_to_device(processed)
         if mode == "eval":
             return self._predict_eval(
                 observation, noise=noise, rng=rng, env_name=env_name
@@ -532,7 +599,10 @@ class Pi0RL(EnvIO, Pi0):
             processed = self.input_transform(
                 forward_inputs, transpose=False, env_name=env_name
             )
-            observation = self._observation_dict_to_device(processed)
+            if self.rl_cfg.device_image_normalization and self.device.type == "npu":
+                observation = self._rl_observation(processed, "actor")
+            else:
+                observation = self._observation_dict_to_device(processed)
         else:
             images: dict[str, torch.Tensor] = {}
             image_masks: dict[str, torch.Tensor] = {}

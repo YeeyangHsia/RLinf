@@ -189,6 +189,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             model_cfg, "noise_logvar_range", default=[0.08, 0.16]
         )
         rl_cfg = Pi0RLConfig(
+            device_image_normalization=bool(
+                OmegaConf.select(model_cfg, "device_image_normalization", default=False)
+            ),
             add_value_head=bool(OmegaConf.select(cfg, "add_value_head", default=False)),
             noise_method=str(
                 OmegaConf.select(model_cfg, "noise_method", default="flow_ode")
