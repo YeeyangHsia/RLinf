@@ -8793,3 +8793,117 @@ def test_openpi_prefill_rejects_bad_prompt(width):
                 tokenized_prompt_mask=torch.ones(32, width, dtype=torch.bool),
             )
         )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "enabled",
+        "disabled",
+        "worker_error",
+        "channel_error",
+        "offload",
+        "reward",
+        "resume",
+        "serial",
+    ],
+)
+def test_channel_init_overlap(monkeypatch, kind):
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    from rlinf.runners import embodied_runner as mod
+
+    trace = []
+    messages = []
+
+    def create(name, **kwargs):
+        trace.append("channel_" + name)
+        if kind == "channel_error" and name == "Actor":
+            raise RuntimeError("channel error")
+        if name == "Actor":
+            assert kwargs["producers"] == [rollout] and kwargs["consumers"] == [actor]
+        return name
+
+    def worker(name):
+        def done():
+            trace.append("wait_" + name)
+            if name == "actor" and kind == "worker_error":
+                raise RuntimeError("worker error")
+
+        def submit():
+            trace.append(name)
+            return SimpleNamespace(wait=done)
+
+        return SimpleNamespace(init_worker=submit)
+
+    env, rollout, actor = worker("env"), worker("rollout"), worker("actor")
+    cfg = OmegaConf.create(
+        {
+            "actor": {"enable_offload": kind == "offload"},
+            "rollout": {"enable_offload": False},
+            "runner": {
+                "weight_sync_interval": 2,
+                "overlap_actor_init": kind != "serial",
+                "overlap_group_launch": True,
+                "overlap_channel_init": kind != "disabled",
+                "resume_dir": "prior" if kind == "resume" else None,
+            },
+            "cluster": {},
+            "env": {"train": {}},
+        }
+    )
+    monkeypatch.setattr(mod, "Channel", SimpleNamespace(create=create))
+    for name in [
+        "select_trajectory_collector",
+        "select_trajectory_dispatcher",
+        "MetricLogger",
+    ]:
+        monkeypatch.setattr(mod, name, lambda cfg: None)
+    monkeypatch.setattr(mod.EmbodiedRunner, "set_max_steps", lambda self: None)
+    monkeypatch.setattr(
+        mod,
+        "get_logger",
+        lambda: SimpleNamespace(info=lambda *args: messages.append(args)),
+    )
+
+    def build():
+        return mod.EmbodiedRunner(
+            cfg, actor, rollout, env, reward=object() if kind == "reward" else None
+        )
+
+    if kind in ("offload", "reward", "resume", "serial"):
+        with pytest.raises(ValueError, match="parallel resident"):
+            build()
+        assert trace == []
+        return
+    if kind == "channel_error":
+        with pytest.raises(RuntimeError, match="channel error"):
+            build()
+        assert not messages
+        return
+    runner = build()
+    try:
+        if kind == "worker_error":
+            with pytest.raises(RuntimeError, match="worker error"):
+                runner.init_workers()
+            assert not messages
+            return
+        runner.init_workers()
+        starts = ["rollout", "env", "actor"]
+        channels = ["channel_Actor", "channel_Env", "channel_Rollout"]
+        if kind == "enabled":
+            assert trace[:3] == starts and sorted(trace[3:6]) == channels
+            assert len(messages) == 2 and all(
+                x <= y for x, y in zip(messages[0][1:4], messages[0][2:5], strict=True)
+            )
+            with pytest.raises(RuntimeError, match="already consumed"):
+                runner.init_workers()
+        else:
+            assert sorted(trace[:3]) == channels and trace[3:6] == starts
+            assert len(messages) == 1
+        assert trace[6:] == ["wait_" + k for k in starts]
+    finally:
+        runner.log_queue.put(None)
+        runner.log_thread.join(timeout=3)

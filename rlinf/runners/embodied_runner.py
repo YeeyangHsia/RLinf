@@ -123,6 +123,30 @@ class EmbodiedRunner:
                 consumers=[self.actor],
             )
 
+        # Only issue RPCs after all worker groups have registered. The channel
+        # hooks need group metadata, not initialized policies or simulators.
+        self._channel_init = None
+        if self.cfg.runner.get("overlap_channel_init", False):
+            if (
+                not self.cfg.runner.get("overlap_group_launch", False)
+                or not self.cfg.runner.get("overlap_actor_init", False)
+                or self.reward is not None
+                or self.critic is not None
+                or self.cfg.runner.get("resume_dir", None) is not None
+                or self.cfg.rollout.get("enable_offload", True)
+                or self.cfg.actor.get("enable_offload", True)
+            ):
+                raise ValueError(
+                    "Channel overlap requires fresh, parallel resident groups"
+                )
+            start = time.monotonic_ns()
+            handles = (
+                self.rollout.init_worker(),
+                self.env.init_worker(),
+                self.actor.init_worker(),
+            )
+            submitted = time.monotonic_ns()
+
         # All producer and consumer groups have registered at this point.
         self.env_channel, self.rollout_channel, self.actor_channel = launch_components(
             self.cfg.runner.get("overlap_group_launch", False),
@@ -130,6 +154,10 @@ class EmbodiedRunner:
             lambda: Channel.create("Rollout"),
             actor_channel,
         )
+        if self.cfg.runner.get("overlap_channel_init", False):
+            if self.actor_channel is None:
+                raise ValueError("Missing training channel")
+            self._channel_init = (start, submitted, time.monotonic_ns(), handles)
         if self.reward is not None:
             self.reward_channel = Channel.create("Reward")
         else:
@@ -209,10 +237,21 @@ class EmbodiedRunner:
                 "Overlapping actor initialization requires fresh, resident models and no reward worker."
             )
 
-        started = time.monotonic()
-        rollout_handle = self.rollout.init_worker()
-        env_handle = self.env.init_worker()
-        actor_handle = self.actor.init_worker() if parallel else None
+        pending = getattr(self, "_channel_init", None)
+        if self.cfg.runner.get("overlap_channel_init", False):
+            if pending is None or not parallel:
+                raise RuntimeError(
+                    "Channel initialization already consumed or not submitted"
+                )
+            self._channel_init = None
+            start, submitted, connected, handles = pending
+            rollout_handle, env_handle, actor_handle = handles
+            started = start / 1e9
+        else:
+            started = time.monotonic()
+            rollout_handle = self.rollout.init_worker()
+            env_handle = self.env.init_worker()
+            actor_handle = self.actor.init_worker() if parallel else None
 
         if self.reward is not None:
             self.reward.init_worker().wait()
@@ -222,6 +261,14 @@ class EmbodiedRunner:
         if actor_handle is None:
             actor_handle = self.actor.init_worker()
         actor_handle.wait()
+        if pending is not None:
+            self.logger.info(
+                "Channel overlap start=%d submitted=%d connected=%d initialized=%d groups=3 channels=3",
+                start,
+                submitted,
+                connected,
+                time.monotonic_ns(),
+            )
         if parallel:
             self.logger.info(
                 "Concurrent actor, rollout and environment initialization finished in %.3f s",
