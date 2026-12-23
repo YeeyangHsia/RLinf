@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import multiprocessing
 import warnings
+from collections.abc import Iterator
 from multiprocessing import connection
 from typing import Any, Callable, Optional, Union
 
@@ -95,6 +97,15 @@ def _worker(
     site_rgba_baseline = np.array(env.sim.model.site_rgba, copy=True)
     # Reset settling steps must not advance LIBERO-Mem subgoals.
     track_subgoals = False
+
+    def _advance(action):
+        obs, reward, done, info = env.step(action)
+        if is_libero_mem and track_subgoals:
+            progress = _update_subgoal_progress(env)
+            done = progress["strict_success"]
+            info = {**info, **progress}
+        return obs, reward, done, info
+
     try:
         while True:
             try:
@@ -103,20 +114,25 @@ def _worker(
                 p.close()
                 break
             if cmd == "step":
-                env_return = env.step(data)
-                if is_libero_mem and track_subgoals:
-                    obs, reward, _done, info = env_return
-                    progress = _update_subgoal_progress(env)
-                    env_return = (
-                        obs,
-                        reward,
-                        progress["strict_success"],
-                        {**info, **progress},
-                    )
+                env_return = _advance(data)
                 if obs_bufs is not None:
                     _encode_obs(env_return[0], obs_bufs)
                     env_return = (None, *env_return[1:])
                 p.send(env_return)
+            elif cmd == "step_chunk":
+                # Only the last observation crosses the pipe. Snapshot metadata
+                # before the simulator can reuse a mutable info dictionary.
+                transitions = []
+                _set_camera_rendering(env, False)
+                try:
+                    for action in data[:-1]:
+                        _, _, done, info = _advance(action)
+                        transitions.append(copy.deepcopy((done, info)))
+                finally:
+                    _set_camera_rendering(env, True)
+                obs, _, done, info = _advance(data[-1])
+                transitions.append((done, info))
+                p.send((obs, transitions))
             elif cmd == "reset":
                 track_subgoals = False
                 soft_reset = bool(data.pop("soft_reset", False))
@@ -323,6 +339,35 @@ class ReconfigureSubprocEnv(SubprocVectorEnv):
             self.workers[i].parent_remote.send(["reset_memory_progress", None])
         for i in id:
             self.workers[i].parent_remote.recv()
+
+    def step_chunk(
+        self, actions: np.ndarray
+    ) -> Iterator[tuple[np.ndarray | None, np.ndarray, np.ndarray]]:
+        """Step all simulators once per action, returning only the final image.
+
+        Yields:
+            Observations (None before the last step), done flags, and info for
+            each control step, in the same environment order as step().
+        """
+        self._assert_is_not_closed()
+        for worker, chunk in zip(self.workers, actions, strict=True):
+            worker.parent_remote.send(("step_chunk", chunk))
+
+        # Drain ready pipes first so a slow simulator cannot block image
+        # transfer from workers that have already finished.
+        pending = {w.parent_remote: i for i, w in enumerate(self.workers)}
+        replies = [None] * len(self.workers)
+        while pending:
+            for pipe in connection.wait(pending):
+                replies[pending.pop(pipe)] = pipe.recv()
+        observations, trajectories = zip(*replies, strict=True)
+        last = actions.shape[1] - 1
+        for step, records in enumerate(zip(*trajectories, strict=True)):
+            dones, infos = zip(*records, strict=True)
+            for env_id, info in enumerate(infos):
+                info["env_id"] = env_id
+            obs = np.stack(observations) if step == last else None
+            yield obs, np.stack(dones), np.stack(infos)
 
     def set_camera_rendering(self, enabled: bool, id=None):
         self._assert_is_not_closed()

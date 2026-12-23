@@ -539,3 +539,45 @@ def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     assert env._task_success_stats == {
         0: {"total": num_trials, "success": (num_trials + 1) // 2}
     }
+
+
+def test_libero_chunk_preserves_control_steps_and_env_order():
+    """One pipe request must preserve transient successes and camera state."""
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.libero.venv import ReconfigureSubprocEnv
+
+    class Simulator:
+        def __init__(self):
+            self.sim = SimpleNamespace(model=SimpleNamespace(site_rgba=np.zeros(4)))
+            self.camera = SimpleNamespace(_enabled=True)
+            self._observables = {"agentview_image": self.camera}
+            self.info = {}
+            self.count = 0
+
+        def step(self, action):
+            self.count += 1
+            self.info.update(count=self.count, rendered=self.camera._enabled)
+            obs = {"position": int(action[0])}
+            return obs, 0.0, bool(action[0] == 2), self.info
+
+        def close(self):
+            pass
+
+    env = ReconfigureSubprocEnv([Simulator, Simulator])
+    try:
+        steps = list(env.step_chunk(np.array([[[1], [2], [3]], [[2], [4], [5]]])))
+        assert len(steps) == 3
+        for i, (obs, done, infos) in enumerate(steps):
+            assert [x["env_id"] for x in infos] == [0, 1]
+            assert [x["count"] for x in infos] == [i + 1] * 2
+            assert [x["rendered"] for x in infos] == [i == 2] * 2
+            np.testing.assert_array_equal(done, [i == 1, i == 0])
+            if i < 2:
+                assert obs is None
+            else:
+                assert [x["position"] for x in obs] == [3, 5]
+        _, _, _, infos = env.step(np.array([[0], [1]]))
+        assert all(x["rendered"] and x["count"] == 4 for x in infos)
+    finally:
+        env.close()

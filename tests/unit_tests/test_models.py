@@ -9843,3 +9843,47 @@ def test_arx5_sft_eval_configs_agree(monkeypatch):
     DualARX5Config(**OmegaConf.to_container(hardware, resolve=True))
     assert evaluation.env.eval.total_num_envs == 1
     assert evaluation.cluster.component_placement.rollout == 0
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_openpi_reuses_rotary_tables_within_one_forward(monkeypatch, checkpoint):
+    """Prefix and cached suffix each need a separate set of rotary tables."""
+    from rlinf.models.embodiment.openpi.modules import gemma
+    from rlinf.models.embodiment.openpi.modules import utils as openpi_utils
+
+    # This test builds CPU tensors, even on accelerator hosts.
+    monkeypatch.setattr(
+        torch.utils.checkpoint.DefaultDeviceType, "_default_device_type", "cpu"
+    )
+    monkeypatch.setattr(openpi_utils, "_torch_compile_enabled", False)
+    config = gemma.Config(
+        width=16, depth=3, mlp_dim=32, num_heads=4, num_kv_heads=1, head_dim=4
+    )
+    torch.manual_seed(16)
+    model = gemma.Module(
+        [config, config], embed_dtype="float32", use_gradient_checkpointing=checkpoint
+    ).train()
+    calls = []
+    original = gemma._rope_sin_cos
+
+    def counted(positions, **kwargs):
+        calls.append(positions.shape[-1])
+        return original(positions, **kwargs)
+
+    monkeypatch.setattr(gemma, "_rope_sin_cos", counted)
+    prefix = torch.randn(2, 5, 16, requires_grad=True)
+    suffix = torch.randn(2, 3, 16, requires_grad=True)
+    positions = torch.arange(8).repeat(2, 1)
+    mask = torch.ones(2, 8, 8, dtype=torch.bool)
+    mask[:, :5, 5:] = False
+    _, cache = model([prefix, None], positions[:, :5], mask[:, :5, :5])
+    outputs, _ = model([None, suffix], positions[:, 5:], mask[:, 5:], kv_cache=cache)
+    loss = outputs[1].square().sum()
+    gradients = torch.autograd.grad(loss, (prefix, suffix))
+    assert calls == [5, 3]
+    full, _ = model([prefix, suffix], positions, mask)
+    expected = torch.autograd.grad(full[1].square().sum(), (prefix, suffix))
+    torch.testing.assert_close(outputs[1], full[1], rtol=1e-5, atol=1e-5)
+    for got, want in zip(gradients, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
+    assert calls == [5, 3, 8]

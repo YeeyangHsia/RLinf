@@ -1095,9 +1095,30 @@ class LiberoEnv(gym.Env):
         if isinstance(actions, torch.Tensor):
             actions = actions.detach().cpu().numpy()
 
+        raw_obs, _, terminations, info_lists = self.env.step(actions)
+        return self._finish_step(
+            raw_obs,
+            terminations,
+            info_lists,
+            auto_reset,
+            _skip_obs_wrap,
+            _include_history,
+        )
+
+    def _finish_step(
+        self,
+        raw_obs: np.ndarray | None,
+        terminations: np.ndarray,
+        info_lists: np.ndarray,
+        auto_reset: bool,
+        _skip_obs_wrap: bool,
+        _include_history: bool,
+    ) -> tuple[
+        dict[str, Any] | None, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]
+    ]:
         self._elapsed_steps += 1
-        raw_obs, _reward, terminations, info_lists = self.env.step(actions)
-        self.current_raw_obs = raw_obs
+        if raw_obs is not None:
+            self.current_raw_obs = raw_obs
         infos = list_of_dict_to_dict_of_list(info_lists)
         truncations = self.elapsed_steps >= self.cfg.max_episode_steps
         obs = None if _skip_obs_wrap else self._wrap_obs(raw_obs)
@@ -1153,41 +1174,36 @@ class LiberoEnv(gym.Env):
 
         raw_chunk_terminations = []
         raw_chunk_truncations = []
-        rendering_disabled = False
-        try:
-            for i in range(chunk_size):
-                should_render = (not self.skip_intermediate_renders) or (
-                    i == chunk_size - 1
+        if self.skip_intermediate_renders and chunk_size > 1:
+            if isinstance(chunk_actions, torch.Tensor):
+                chunk_actions = chunk_actions.detach().cpu().numpy()
+            steps = (
+                self._finish_step(
+                    raw_obs,
+                    done,
+                    info,
+                    auto_reset=False,
+                    _skip_obs_wrap=raw_obs is None,
+                    _include_history=raw_obs is not None,
                 )
-                if self.skip_intermediate_renders and i == 0 and chunk_size > 1:
-                    self.env.set_camera_rendering(False)
-                    rendering_disabled = True
-                elif (
-                    self.skip_intermediate_renders
-                    and i == chunk_size - 1
-                    and rendering_disabled
-                ):
-                    self.env.set_camera_rendering(True)
-                    rendering_disabled = False
-
-                actions = chunk_actions[:, i]
-                extracted_obs, step_reward, terminations, truncations, infos = (
-                    self.step(
-                        actions,
-                        auto_reset=False,
-                        _skip_obs_wrap=not should_render,
-                        _include_history=i == chunk_size - 1,
-                    )
+                for raw_obs, done, info in self.env.step_chunk(chunk_actions)
+            )
+        else:
+            steps = (
+                self.step(
+                    chunk_actions[:, i],
+                    auto_reset=False,
+                    _include_history=i == chunk_size - 1,
                 )
-                obs_list.append(extracted_obs)
-                infos_list.append(infos)
+                for i in range(chunk_size)
+            )
 
-                chunk_rewards.append(step_reward)
-                raw_chunk_terminations.append(terminations)
-                raw_chunk_truncations.append(truncations)
-        finally:
-            if rendering_disabled:
-                self.env.set_camera_rendering(True)
+        for obs, reward, terminations, truncations, info in steps:
+            obs_list.append(obs)
+            infos_list.append(info)
+            chunk_rewards.append(reward)
+            raw_chunk_terminations.append(terminations)
+            raw_chunk_truncations.append(truncations)
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)  # [num_envs, chunk_steps]
         raw_chunk_terminations = torch.stack(

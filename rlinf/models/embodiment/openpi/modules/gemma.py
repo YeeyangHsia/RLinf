@@ -311,6 +311,7 @@ class Attention(nn.Module):
         attn_mask: torch.Tensor,
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
         prepared_sdpa_mask: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prepared_rope: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]:
         """Multi-expert attention forward.
 
@@ -322,6 +323,8 @@ class Attention(nn.Module):
             positions: (B, T) positional indices covering full concatenated sequence
             attn_mask: (B, 1, T, S) attention mask
             kv_cache: optional (k, v) cache tuple
+            prepared_sdpa_mask: Mask prepared once per forward.
+            prepared_rope: Shared sine and cosine for these positions.
 
         Returns:
             (outputs, new_kv_cache)
@@ -331,9 +334,6 @@ class Attention(nn.Module):
         q_parts, k_parts, v_parts = [], [], []
         for i, x in enumerate(xs):
             if x is None:
-                q_parts.append(None)
-                k_parts.append(None)
-                v_parts.append(None)
                 continue
 
             B, T, _ = x.shape
@@ -350,15 +350,25 @@ class Attention(nn.Module):
             k_parts.append(k)
             v_parts.append(v)
 
-        # Concatenate along sequence dimension (dim=1) — matching JAX jnp.concatenate(axis=1)
-        q = torch.cat([q for q in q_parts if q is not None], dim=1)
-        k = torch.cat([k for k in k_parts if k is not None], dim=1)
-        v = torch.cat([v for v in v_parts if v is not None], dim=1)
+        # Prefix-only and suffix-only passes each have a single active expert.
+        if len(q_parts) == 1:
+            q, k, v = (
+                q_parts[0].contiguous(),
+                k_parts[0].contiguous(),
+                v_parts[0].contiguous(),
+            )
+        else:
+            q = torch.cat(q_parts, dim=1)
+            k = torch.cat(k_parts, dim=1)
+            v = torch.cat(v_parts, dim=1)
 
         # Apply RoPE
         if self.pytorch_numerics:
             q = _apply_rope_pytorch(q, positions=positions)
             k = _apply_rope_pytorch(k, positions=positions)
+        elif prepared_rope is not None:
+            sin, cos = prepared_rope
+            q, k = apply_rope_half_pair(q, k, cos, sin)
         else:
             q, k = _apply_rope_pair(q, k, positions=positions)
 
@@ -552,6 +562,7 @@ class Block(nn.Module):
         skip_prefix_ffn: bool = False,
         prefix_requires_grad: bool = True,
         prepared_sdpa_mask: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prepared_rope: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]:
         """Forward pass.
 
@@ -564,6 +575,7 @@ class Block(nn.Module):
             skip_prefix_ffn: Skip expert-0 outputs after attention.
             prefix_requires_grad: Track gradients through the expert-0 FFN.
             prepared_sdpa_mask: Prepared SDPA mask shared across blocks.
+            prepared_rope: Shared sine and cosine for these positions.
 
         Returns:
             (outputs, new_kv_cache)
@@ -587,6 +599,7 @@ class Block(nn.Module):
             attn_mask,
             kv_cache,
             prepared_sdpa_mask=prepared_sdpa_mask,
+            prepared_rope=prepared_rope,
         )
         post_attn = [self.dropout(p) if p is not None else None for p in post_attn]
 
@@ -718,6 +731,14 @@ class Module(nn.Module):
         if not self.pytorch_numerics and sdpa_attention_enabled():
             prepared_sdpa_mask = _prepare_sdpa_mask(mask)
 
+        # Positions are identical across layers, but not across forwards.
+        # Keep the compiled and PyTorch-compatible rotation paths unchanged.
+        prepared_rope = None
+        if not self.pytorch_numerics and not torch_compile_enabled():
+            prepared_rope = _rope_sin_cos(
+                positions, head_dim=self.configs[0].head_dim, device=positions.device
+            )
+
         xs = list(embedded)
 
         # Cast all embedded tokens to embed_dtype, matching JAX:
@@ -752,6 +773,7 @@ class Module(nn.Module):
                     skip_prefix_ffn,
                     layer_prefix_grad,
                     prepared_sdpa_mask,
+                    prepared_rope,
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
                 )
             else:
@@ -764,6 +786,7 @@ class Module(nn.Module):
                     skip_prefix_ffn,
                     layer_prefix_grad,
                     prepared_sdpa_mask,
+                    prepared_rope,
                 )
             new_layer_kv_caches.append(new_kv)
 
