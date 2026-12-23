@@ -191,6 +191,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             model_cfg, "noise_logvar_range", default=[0.08, 0.16]
         )
         rl_cfg = Pi0RLConfig(
+            lane_prefill=bool(
+                OmegaConf.select(model_cfg, "lane_prefill", default=False)
+            ),
             paired_rollout=bool(
                 OmegaConf.select(model_cfg, "paired_rollout", default=False)
             ),

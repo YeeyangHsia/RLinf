@@ -8722,3 +8722,74 @@ def test_openpi_direct_load_refuses_before_any_change(cause):
     with pytest.raises(RuntimeError, match="Unverified"):
         _stage_bf16_backbone(m, w, check)
     assert [(id(p), p.dtype, p.data_ptr()) for p in m.parameters()] == before
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_openpi_prefill_preserves_lanes_and_rng(rank):
+    from rlinf.models.embodiment.openpi.lane_prefill import make_plan
+
+    initial = torch.get_rng_state()
+    order, source, dest = make_plan(42, rank)
+    assert torch.equal(initial, torch.get_rng_state())
+    assert order.shape == source.shape == dest.shape == (16, 32)
+    assert torch.equal(order.flatten()[dest], source)
+    assert torch.equal(source.flatten().sort().values, torch.arange(512))
+    assert torch.equal(dest % 32, torch.arange(32).expand(16, -1))
+    assert torch.all(source[1:] > source[:-1])
+    assert torch.equal(
+        order.flatten(),
+        torch.randperm(512, generator=torch.Generator().manual_seed(42 + rank)),
+    )
+
+
+@pytest.mark.parametrize("seed,rank", [(43, 0), (42, -1), (42, 4)])
+def test_openpi_prefill_bad_rank(seed, rank):
+    from rlinf.models.embodiment.openpi.lane_prefill import make_plan
+
+    with pytest.raises(ValueError, match="rank or seed"):
+        make_plan(seed, rank)
+
+
+@pytest.mark.parametrize("error", ["step", "order", "text", "mask", "exhausted"])
+def test_openpi_prefill_rejects_drift(error):
+    from rlinf.models.embodiment.openpi.lane_prefill import LanePrefill, make_plan
+
+    lane = LanePrefill(None)
+    lane.step = 0
+    lane.order = make_plan(42, 1)[0]
+    ids = lane.order[0].tolist()
+    obs = SimpleNamespace(
+        tokenized_prompt=torch.ones((32, 20), dtype=torch.int64),
+        tokenized_prompt_mask=torch.ones((32, 20), dtype=torch.bool),
+    )
+    lane.data = [
+        torch.ones(32),
+        torch.ones(32),
+        obs.tokenized_prompt.clone(),
+        obs.tokenized_prompt_mask.clone(),
+    ]
+    a, b = lane.tokens(obs, 0, ids)
+    assert a.numel() == b.numel() == 32
+    if error == "order":
+        ids.reverse()
+    if error == "text":
+        obs.tokenized_prompt[16, 7] = 3
+    if error == "mask":
+        obs.tokenized_prompt_mask[10, 7] = False
+    if error == "exhausted":
+        lane.used = 512
+    with pytest.raises(RuntimeError):
+        lane.tokens(obs, int(error == "step"), ids)
+
+
+@pytest.mark.parametrize("width", [0, 19, 22])
+def test_openpi_prefill_rejects_bad_prompt(width):
+    from rlinf.models.embodiment.openpi.lane_prefill import prompt_record
+
+    with pytest.raises(RuntimeError, match="Incompatible"):
+        prompt_record(
+            SimpleNamespace(
+                tokenized_prompt=torch.ones(32, width, dtype=torch.int64),
+                tokenized_prompt_mask=torch.ones(32, width, dtype=torch.bool),
+            )
+        )

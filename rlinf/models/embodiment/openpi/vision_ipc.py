@@ -110,7 +110,7 @@ class RolloutPrefixCache:
         if len(self.regions) != slot or self.resident != slot * size:
             raise RuntimeError("Incomplete paired vision window")
 
-    def publish(self, kv: tuple, sources: list) -> torch.Tensor:
+    def publish(self, kv: tuple, sources: list, prompt=None) -> torch.Tensor:
         """Export only the actual policy output. Bootstrap-only calls have no slot."""
         (source,) = sources
         key = source.key
@@ -147,6 +147,7 @@ class RolloutPrefixCache:
                     "batch": batch,
                     "length": length,
                     "consumer": consumer,
+                    "prompt": prompt,
                 },
             )
         except Exception:
@@ -253,6 +254,7 @@ class VisionExchange:
         self.enabled = True
         self.step = -1
         self.consumed = set()
+        self.prefill = None
 
     @staticmethod
     def eligible(model, obs):
@@ -291,7 +293,7 @@ class VisionExchange:
             )
         )
 
-    def publish(self, features, sources):
+    def publish(self, features, sources, obs=None):
         if (
             len(sources) != 1
             or sources[0].size != 32
@@ -307,6 +309,10 @@ class VisionExchange:
         if len(features) != 2 or not self.valid_pair(tokens):
             raise ValueError("Invalid SigLIP feature geometry")
         pair = tuple(x.unsqueeze(2) for x in tokens)
+        if self.prefill is not None:
+            from rlinf.models.embodiment.openpi.lane_prefill import prompt_record
+
+            return self.transport.publish((pair,), sources, prompt_record(obs))
         return self.transport.publish((pair,), sources)
 
     def routes(self, refs, step):
@@ -340,9 +346,12 @@ class VisionExchange:
             if not self.eligible(model, obs):
                 raise ValueError("Vision tower or masks changed")
             ids = self.routes(refs, step)
-            mask = torch.ones((32, 256), device=obs.state.device, dtype=torch.bool)
-            _, pairs = self.transport.fetch(refs, mask)
-            tokens = [x.squeeze(2) for x in pairs[0]]
+            if self.prefill is not None:
+                tokens = self.prefill.tokens(obs, step, ids)
+            else:
+                mask = torch.ones((32, 256), device=obs.state.device, dtype=torch.bool)
+                _, pairs = self.transport.fetch(refs, mask)
+                tokens = [x.squeeze(2) for x in pairs[0]]
             if not self.valid_pair(tokens):
                 raise ValueError("Invalid fetched features")
             check = self.step != step

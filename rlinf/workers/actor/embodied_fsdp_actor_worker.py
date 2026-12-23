@@ -289,6 +289,18 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         """
         clear_memory(sync=False)
 
+        if self.cfg.actor.model.get("openpi", {}).get("lane_prefill", False):
+            if (
+                self._world_size != 4
+                or self.cfg.actor.enable_offload
+                or self.cfg.algorithm.update_epoch != 1
+            ):
+                raise RuntimeError(
+                    "Lane prefill requires the validated four-rank actor"
+                )
+            self.model.vision_exchange.prefill.prepare(
+                self.model, self.cfg.actor.seed, self._rank, self.version
+            )
         trajectories: dict[str | None, list[Trajectory]] = defaultdict(list)
         for _ in range(self._rollout_geometry.shards_per_actor()):
             trajectory: Trajectory = await input_channel.get(async_op=True).async_wait()

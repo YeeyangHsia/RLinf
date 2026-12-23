@@ -59,6 +59,7 @@ class Pi0RLConfig:
     device_image_normalization: bool = False
     vision_cache_id: str | None = None
     paired_rollout: bool = False
+    lane_prefill: bool = False
 
     def __post_init__(self) -> None:
         if self.rl_mode not in {"default", "art"}:
@@ -205,6 +206,10 @@ class Pi0RL(EnvIO, Pi0):
                 paired=rl_cfg.paired_rollout,
             )
             self.vision_exchange = VisionExchange(transport)
+            if rl_cfg.lane_prefill:
+                from rlinf.models.embodiment.openpi.lane_prefill import LanePrefill
+
+                self.vision_exchange.prefill = LanePrefill(self.vision_exchange)
         self.global_step = 0
         self._suffix_graphs = {}
         self._suffix_disabled = False
@@ -667,7 +672,11 @@ class Pi0RL(EnvIO, Pi0):
             "model_actions": x_0,
         }
         if export:
-            result["publish_vision"] = lambda sources: exchange.publish(vision, sources)
+            result["publish_vision"] = (
+                lambda sources: exchange.publish(vision, sources, observation)
+                if exchange.prefill is not None
+                else exchange.publish(vision, sources)
+            )
         return actions, result
 
     def _art_anchor(
@@ -884,7 +893,14 @@ class Pi0RL(EnvIO, Pi0):
                 vision = exchange.fetch(
                     self, observation, forward_inputs.get("vision_ref")
                 )
-        if vision is None:
+        if exchange is not None and getattr(exchange, "prefill", None) is not None:
+            if vision is None:
+                raise RuntimeError("Preloaded vision unavailable")
+            with torch.no_grad():
+                prefix_out, prefix_mask, kv_cache = exchange.prefill.take(
+                    self, observation, vision
+                )
+        elif vision is None:
             prefix_out, prefix_mask, kv_cache = self._build_prefix_cache_for_actor(
                 observation
             )
