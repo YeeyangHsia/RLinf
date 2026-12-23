@@ -8436,3 +8436,227 @@ def test_rollout_reuse_openpi_value_guard(case, monkeypatch):
     else:
         w._consume_openpi_draws.assert_not_called()
         assert result is None
+
+
+def _paired_runner():
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    runner = object.__new__(EmbodiedRunner)
+    runner.cfg = OmegaConf.create(
+        {
+            "runner": {
+                "ckpt_path": None,
+                "resume_dir": None,
+                "val_check_interval": -1,
+                "save_interval": -1,
+            },
+            "actor": {
+                "enable_offload": False,
+                "micro_batch_size": 32,
+                "global_batch_size": 128,
+                "model": {
+                    "openpi": {
+                        "paired_rollout": True,
+                        "action_chunk": 10,
+                        "config_name": "pi05_libero",
+                        "train_expert_only": True,
+                        "vision_cache_id": "/private",
+                    }
+                },
+            },
+            "rollout": {
+                "enable_offload": False,
+                "pipeline_stage_num": 1,
+                "recompute_logprobs": False,
+            },
+            "env": {
+                "train": {
+                    "rollout_epoch": 1,
+                    "task_suite_name": "libero_10",
+                    "total_num_envs": 128,
+                    "max_steps_per_rollout_epoch": 160,
+                }
+            },
+            "algorithm": {"update_epoch": 1},
+        }
+    )
+    runner.global_step = 0
+    runner.max_steps = 4
+    runner.weight_sync_interval = 2
+    runner.overlap_env_bootstrap = True
+    runner._profile_steps = runner.critic = runner.reward = None
+    runner._profile_all_steps = False
+    return runner
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("global_step", 1),
+        ("max_steps", 3),
+        ("weight_sync_interval", 1),
+        ("overlap_env_bootstrap", False),
+        ("_profile_steps", [1]),
+        ("reward", 1),
+        ("critic", 1),
+        ("cfg.runner.val_check_interval", 1),
+        ("cfg.runner.save_interval", 2),
+        ("cfg.runner.use_training_pipeline", True),
+        ("cfg.rollout.pipeline_stage_num", 2),
+        ("cfg.algorithm.update_epoch", 2),
+        ("cfg.actor.enable_offload", True),
+        ("cfg.actor.micro_batch_size", 16),
+        ("cfg.actor.model.openpi.vision_cache_id", None),
+    ],
+)
+def test_paired_rollout_invalid_schedule(key, value):
+    r = _paired_runner()
+    if key.startswith("cfg."):
+        OmegaConf.update(r.cfg, key[4:], value)
+    else:
+        setattr(r, key, value)
+    with pytest.raises(ValueError, match="two-step"):
+        r.run()
+
+
+def test_paired_rollout_preserves_serial_order_and_timing():
+    from contextlib import nullcontext
+
+    def run(paired):
+        r = _paired_runner()
+        r.cfg.actor.model.openpi.paired_rollout = paired
+        r.env_channel, r.rollout_channel, r.actor_channel, r.reward_channel = (
+            1,
+            2,
+            3,
+            None,
+        )
+        r.timer = lambda *a, **kw: nullcontext()
+        r.logger = Mock()
+        r._finish_run = Mock()
+        r._maybe_eval_and_checkpoint = lambda step: {}
+        steps = {}
+        events = []
+        outputs = []
+        versions = []
+        pending = []
+
+        def set_step(role, step):
+            assert step == steps.get(role, -1) + 1
+            steps[role] = step
+            return Mock()
+
+        def sync():
+            assert steps["actor"] == steps["env"] == steps["rollout"]
+            assert len(outputs) == steps["actor"]
+            versions.append(steps["actor"])
+
+        def start(role):
+            step = steps[role]
+
+            def drain(return_per_rank):
+                assert return_per_rank and steps[role] == step
+                events.append(("drain_" + role, step))
+                return ({"duration": step}, [role])
+
+            if role == "rollout":
+                assert step == steps["env"]
+                pending.append((step, versions[-1]))
+            events.append((role, step))
+            return SimpleNamespace(wait=lambda: step, consume_durations=drain)
+
+        def recv(**kw):
+            step = steps["actor"]
+            assert len(outputs) == step
+            assert pending.pop(0) == (step, step - step % 2)
+            return Mock()
+
+        def train():
+            step = steps["actor"]
+            events.append(("train", step))
+
+            def finish():
+                assert steps["actor"] == step
+                events.append(("trained", step))
+                outputs.append(step)
+                return [step]
+
+            return SimpleNamespace(wait=finish)
+
+        def log(**kw):
+            step = kw["step"]
+            assert kw["actor_training_metrics"] == [step]
+            if paired:
+                assert kw["collected_durations"] == (
+                    ({"duration": step}, ["env"]),
+                    ({"duration": step}, ["rollout"]),
+                )
+
+        def prefetch(**kw):
+            events.append(("prefetch", steps["env"] + 1))
+            return Mock()
+
+        r._log_step_metrics = log
+        r.update_rollout_weights = sync
+        r.actor = SimpleNamespace(
+            set_global_step=lambda s: set_step("actor", s),
+            recv_rollout_trajectories=recv,
+            compute_advantages_and_returns=Mock(),
+            run_training=train,
+        )
+        r.env = SimpleNamespace(
+            set_global_step=lambda s: set_step("env", s),
+            interact=lambda **kw: start("env"),
+            prefetch_train_bootstrap=prefetch,
+        )
+        r.rollout = SimpleNamespace(
+            set_global_step=lambda s: set_step("rollout", s),
+            generate=lambda **kw: start("rollout"),
+        )
+        r.run()
+        r._finish_run.assert_called_once()
+        assert not pending and r.global_step == 4 and outputs == list(range(4))
+        assert versions == [0, 2]
+        for step in range(3):
+            assert events.index(("prefetch", step + 1)) < events.index(
+                ("rollout", step + 1)
+            )
+            assert (
+                events.index(("trained", step)) > events.index(("rollout", step + 1))
+            ) == (paired and step % 2 == 0)
+        return [e for e in events if e[0] in ("train", "prefetch")], outputs, versions
+
+    assert run(False) == run(True)
+
+
+def test_paired_rollout_no_early_release(tmp_path):
+    from rlinf.models.embodiment.openpi.vision_ipc import RolloutPrefixCache
+
+    c = object.__new__(RolloutPrefixCache)
+    c.regions = {}
+    c.paired = True
+    c.resident = c.exports = 0
+    c.capacity = 2 << 30
+    size = 1 << 26
+    for step in range(4):
+        for chunk in range(16):
+            if step == 2 and chunk == 0:
+                with pytest.raises(RuntimeError, match="Unacknowledged"):
+                    c._prepare_slot(step, chunk, size)
+                assert len(c.regions) == 32
+                for p in c.regions:
+                    p.with_suffix(".done").touch()
+            with pytest.raises(RuntimeError, match="Out-of-order"):
+                c._prepare_slot(step, chunk + 1, size)
+            c._prepare_slot(step, chunk, size)
+            assert len(c.regions) == 16 * (step % 2) + chunk
+            p = tmp_path / f"step{step}-chunk{chunk}"
+            p.touch()
+            c.regions[p] = SimpleNamespace(size=size, close=Mock())
+            if not step % 2:
+                p.with_suffix(".done").touch()
+            c.resident += size
+            c.exports += 32
+    assert len(c.regions) == 32 and c.resident == 2 << 30
+    with pytest.raises(RuntimeError, match="Out-of-order"):
+        c._prepare_slot(4, 0, size // 2)

@@ -58,6 +58,7 @@ class Pi0RLConfig:
     config_name: str = ""
     device_image_normalization: bool = False
     vision_cache_id: str | None = None
+    paired_rollout: bool = False
 
     def __post_init__(self) -> None:
         if self.rl_mode not in {"default", "art"}:
@@ -195,7 +196,13 @@ class Pi0RL(EnvIO, Pi0):
             ):
                 raise ValueError("Vision reuse requires a frozen pi0.5 image tower")
             transport = RolloutPrefixCache(
-                rl_cfg.vision_cache_id, 1, 1, 2048, torch.bfloat16, capacity=1 << 30
+                rl_cfg.vision_cache_id,
+                1,
+                1,
+                2048,
+                torch.bfloat16,
+                capacity=(2 if rl_cfg.paired_rollout else 1) << 30,
+                paired=rl_cfg.paired_rollout,
             )
             self.vision_exchange = VisionExchange(transport)
         self.global_step = 0

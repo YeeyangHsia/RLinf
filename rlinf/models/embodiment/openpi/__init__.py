@@ -190,6 +190,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             model_cfg, "noise_logvar_range", default=[0.08, 0.16]
         )
         rl_cfg = Pi0RLConfig(
+            paired_rollout=bool(
+                OmegaConf.select(model_cfg, "paired_rollout", default=False)
+            ),
             vision_cache_id=OmegaConf.select(
                 model_cfg, "vision_cache_id", default=None
             ),

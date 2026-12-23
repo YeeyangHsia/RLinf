@@ -44,6 +44,7 @@ class RolloutPrefixCache:
         dtype: torch.dtype,
         *,
         capacity: int = 8 << 30,
+        paired: bool = False,
     ):
         self.folder = Path(scope)
         if not self.folder.is_dir() or self.folder.stat().st_mode & 0o077:
@@ -51,6 +52,7 @@ class RolloutPrefixCache:
         self.layers, self.heads, self.dim = depth * 2, heads, dim
         self.dtype = dtype
         self.capacity = capacity
+        self.paired = paired
         self.resident = 0
         self.regions = {}
         self.imports = {}
@@ -86,6 +88,28 @@ class RolloutPrefixCache:
     def _slot(self, step: int, chunk: int) -> Path:
         return self.folder / f"gpu{self.device}-step{step}-chunk{chunk}"
 
+    def _prepare_slot(self, step: int, chunk: int, size: int) -> None:
+        if not self.paired:
+            self._retire()
+            return
+        # Leave both steps resident until the full window is acknowledged.
+        # A reader may still be gathering step n while step n+1 is exported.
+        if (
+            step < 0
+            or chunk not in range(16)
+            or self.exports != (step * 16 + chunk) * 32
+            or size != 1 << 26
+            or self.capacity != 2 << 30
+        ):
+            raise RuntimeError("Out-of-order paired vision export")
+        slot = (step % 2) * 16 + chunk
+        if slot == 0:
+            if any(not p.with_suffix(".done").exists() for p in self.regions):
+                raise RuntimeError("Unacknowledged previous vision window")
+            self._retire()
+        if len(self.regions) != slot or self.resident != slot * size:
+            raise RuntimeError("Incomplete paired vision window")
+
     def publish(self, kv: tuple, sources: list) -> torch.Tensor:
         """Export only the actual policy output. Bootstrap-only calls have no slot."""
         (source,) = sources
@@ -99,7 +123,7 @@ class RolloutPrefixCache:
         if (heads, dim) != (self.heads, self.dim) or kv[0][0].dtype != self.dtype:
             raise ValueError("Unexpected KV shape or dtype")
         path = self._slot(step, chunk)
-        self._retire()
+        self._prepare_slot(step, chunk, kv[0][0].nbytes * self.layers)
         if path in self.regions or path.exists():
             raise RuntimeError("Duplicate live IPC chunk")
         size = kv[0][0].nbytes * self.layers
