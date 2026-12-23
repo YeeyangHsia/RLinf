@@ -865,3 +865,80 @@ def test_static_mesh_bounds_across_mirror_resets():
     assert not _visible_faces(
         xyz, faces, [direct, (eye, plane, np.array([-0.30]))]
     ).any()
+
+
+@pytest.mark.parametrize("kind", ["valid", "shape", "dtype", "inverted"])
+def test_libero_policy_resize(kind, monkeypatch):
+    from openpi_client.image_tools import resize_with_pad
+
+    from rlinf.envs.sim.libero import utils
+
+    generator = np.random.default_rng(5417)
+    raw = {
+        k: generator.integers(0, 256, (256, 256, 3), dtype=np.uint8)
+        for k in ("agentview_image", "robot0_eye_in_hand_image")
+    }
+    before = {k: v.copy() for k, v in raw.items()}
+    if kind == "shape":
+        raw["agentview_image"] = raw["agentview_image"][:224, :224]
+    if kind == "dtype":
+        raw["robot0_eye_in_hand_image"] = raw["robot0_eye_in_hand_image"].astype(
+            np.float32
+        )
+    if kind == "inverted":
+        monkeypatch.setattr(
+            utils, "get_libero_image", lambda obs: obs["agentview_image"][::-1]
+        )
+    if kind != "valid":
+        with pytest.raises((ValueError, RuntimeError)):
+            utils.resize_policy_pair(raw, verify=True)
+        return
+    compact = utils.resize_policy_pair(raw, verify=True)
+    for key, extract in zip(
+        raw, (get_libero_image, get_libero_wrist_image), strict=True
+    ):
+        np.testing.assert_array_equal(raw[key], before[key])
+        expected = resize_with_pad(
+            np.ascontiguousarray(before[key][::-1, ::-1]), 224, 224
+        )
+        np.testing.assert_array_equal(extract(compact), expected)
+        assert compact[key].flags.c_contiguous
+        assert not np.shares_memory(raw[key], compact[key])
+
+
+def test_libero_policy_resize_reset_and_chunk():
+    from openpi_client.image_tools import resize_with_pad
+
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
+    from rlinf.envs.sim.libero.utils import resize_policy_pair
+
+    env = LiberoEnv.__new__(LiberoEnv)
+    env.is_libero_mem = False
+    env.task_descriptions = ["a", "a"]
+    env.resize_policy_images = True
+    generator = np.random.default_rng(550)
+    raw = {
+        k: generator.integers(0, 256, (256, 256, 3), dtype=np.uint8)
+        for k in ("agentview_image", "robot0_eye_in_hand_image")
+    }
+    raw.update(
+        robot0_eef_pos=np.zeros(3),
+        robot0_eef_quat=np.array([0.0, 0.0, 0.0, 1.0]),
+        robot0_gripper_qpos=np.zeros(2),
+    )
+    compact = resize_policy_pair(raw)
+    wrapped = env._wrap_obs([raw, compact])
+    for k, fn in (
+        ("main_images", get_libero_image),
+        ("wrist_images", get_libero_wrist_image),
+    ):
+        expected = resize_with_pad(np.ascontiguousarray(fn(raw)), 224, 224)
+        np.testing.assert_array_equal(
+            wrapped[k].numpy(), np.stack([expected, expected])
+        )
+    torch.testing.assert_close(
+        wrapped["states"][0], wrapped["states"][1], rtol=0, atol=0
+    )
+    compact["robot0_eye_in_hand_image"] = raw["robot0_eye_in_hand_image"]
+    with pytest.raises(ValueError):
+        env._wrap_obs([compact])

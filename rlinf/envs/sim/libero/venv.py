@@ -131,6 +131,7 @@ def _worker(
     is_libero_mem: bool = False,
     parallel_cameras: bool = False,
     static_mesh_faces: bool = False,
+    resize_policy_images: bool = False,
 ) -> None:
     def _encode_obs(
         obs: Union[dict, tuple, np.ndarray], buffer: Union[dict, tuple, ShArray]
@@ -147,6 +148,7 @@ def _worker(
 
     parent.close()
     env = env_fn_wrapper.data()
+    verify_resize = True
 
     def make_pair():
         if not parallel_cameras:
@@ -222,8 +224,15 @@ def _worker(
                     transitions.append((done, info))
                 if static_mesh_faces and cmd == "culled_step_chunk":
                     counters = [*counters, *culler.main.face_stats]
+                if resize_policy_images:
+                    from rlinf.envs.sim.libero.utils import resize_policy_pair
+
+                    obs = resize_policy_pair(obs, verify=verify_resize)
+                    counters = [*counters, 1, int(verify_resize)]
+                    verify_resize = False
                 p.send((obs, transitions, used, counters))
             elif cmd == "reset":
+                verify_resize = True
                 track_subgoals = False
                 soft_reset = bool(data.pop("soft_reset", False))
                 if soft_reset:
@@ -368,6 +377,7 @@ class ReconfigureSubprocEnvWorker(SubprocEnvWorker):
         is_libero_mem: bool = False,
         parallel_cameras: bool = False,
         static_mesh_faces: bool = False,
+        resize_policy_images: bool = False,
     ):
         ctx = multiprocessing.get_context("spawn")
         self.parent_remote, self.child_remote = ctx.Pipe()
@@ -387,6 +397,7 @@ class ReconfigureSubprocEnvWorker(SubprocEnvWorker):
             is_libero_mem,
             parallel_cameras,
             static_mesh_faces,
+            resize_policy_images,
         )
         self.process = ctx.Process(target=_worker, args=args, daemon=True)
         self.process.start()
@@ -413,12 +424,22 @@ class ReconfigureSubprocEnv(SubprocVectorEnv):
         cull_meshes: bool = False,
         parallel_cameras: bool = False,
         static_mesh_faces: bool = False,
+        resize_policy_images: bool = False,
         **kwargs: Any,
     ) -> None:
         self.split_step = split_step
         self.cull_meshes = cull_meshes
         self.parallel_cameras = parallel_cameras
         self.static_mesh_faces = static_mesh_faces
+        if resize_policy_images and (
+            is_libero_mem
+            or not (
+                split_step and cull_meshes and parallel_cameras and static_mesh_faces
+            )
+        ):
+            raise ValueError("Pre-resize requires standard LIBERO paired cameras")
+        self.resize_policy_images = resize_policy_images
+        self.resize_batches = 0
 
         def worker_fn(fn: Callable[[], gym.Env]) -> ReconfigureSubprocEnvWorker:
             return ReconfigureSubprocEnvWorker(
@@ -427,6 +448,7 @@ class ReconfigureSubprocEnv(SubprocVectorEnv):
                 is_libero_mem=is_libero_mem,
                 parallel_cameras=parallel_cameras,
                 static_mesh_faces=static_mesh_faces,
+                resize_policy_images=resize_policy_images,
             )
 
         BaseVectorEnv.__init__(self, env_fns, worker_fn, **kwargs)
@@ -499,8 +521,18 @@ class ReconfigureSubprocEnv(SubprocVectorEnv):
                     )
                     if self.static_mesh_faces:
                         get_logger().info(
-                            "OSMesa static frames=%d triangles=%d", *totals[9:]
+                            "OSMesa static frames=%d triangles=%d", *totals[9:11]
                         )
+                if self.resize_policy_images:
+                    if len(totals) != 13 or totals[11] != len(observations):
+                        raise RuntimeError("Incomplete resized camera batch")
+                    get_logger().info(
+                        "Policy resize chunk=%d pairs=%d verified=%d",
+                        self.resize_batches,
+                        totals[11],
+                        totals[12],
+                    )
+                    self.resize_batches += 1
         last = actions.shape[1] - 1
         for step, records in enumerate(zip(*trajectories, strict=True)):
             dones, infos = zip(*records, strict=True)

@@ -60,8 +60,22 @@ class Pi0RLConfig:
     vision_cache_id: str | None = None
     paired_rollout: bool = False
     lane_prefill: bool = False
+    reuse_policy_inputs: bool = False
 
     def __post_init__(self) -> None:
+        if self.reuse_policy_inputs and not (
+            self.config_name == "pi05_libero"
+            and self.lane_prefill
+            and self.paired_rollout
+            and self.vision_cache_id
+            and self.device_image_normalization
+            and self.train_expert_only
+            and self.rl_mode == "default"
+            and not self.is_nft
+        ):
+            raise ValueError(
+                "Policy input reuse requires the validated pi05_libero prefill path"
+            )
         if self.rl_mode not in {"default", "art"}:
             raise ValueError(
                 f"openpi.rl_mode must be 'default' or 'art', got {self.rl_mode!r}"
@@ -457,6 +471,14 @@ class Pi0RL(EnvIO, Pi0):
             suffix_request=suffix_request,
         )
         # Match OpenPI: stash raw env obs so the actor can re-transform.
+        if self.rl_cfg.reuse_policy_inputs and suffix_request is not None:
+            if self.device.type != "npu" or "publish_vision" not in result:
+                raise RuntimeError(
+                    "Policy input reuse requires a published vision batch"
+                )
+            result["forward_inputs"]["policy_state"] = (
+                observation.state.detach().clone()
+            )
         result["forward_inputs"].update(_clone_replay_obs(repacked))
         return actions, result
 
@@ -805,6 +827,102 @@ class Pi0RL(EnvIO, Pi0):
             nft_state["nft_noise_level"],
         )
 
+    @torch.no_grad()
+    def _policy_replay(self, inputs, env_name):
+        """Use the same resized RGB bytes, normalized state and token IDs as rollout."""
+        exchange = self.vision_exchange
+        if (
+            not self.training
+            or not self.pi05
+            or self.device.type != "npu"
+            or exchange is None
+            or not exchange.enabled
+            or exchange.prefill is None
+            or exchange.prefill.step != self.global_step
+            or "vision_ref" not in inputs
+        ):
+            raise RuntimeError("Invalid policy replay context")
+        state = inputs["policy_state"]
+        a = inputs["observation/image"]
+        b = inputs["observation/wrist_image"]
+        text = inputs["tokenized_prompt"]
+        mask = inputs["tokenized_prompt_mask"]
+        self._validate_policy_batch(a, b, state, text, mask)
+        dev = state.device
+        processed = {
+            "image": dict(zip(IMAGE_KEYS, (a, b, torch.zeros_like(a)), strict=True)),
+            "image_mask": {
+                k: torch.full((32,), i != 2, device=dev, dtype=torch.bool)
+                for i, k in enumerate(IMAGE_KEYS)
+            },
+            "state": state,
+            "tokenized_prompt": text,
+            "tokenized_prompt_mask": mask,
+        }
+        obs = preprocess_observation(
+            self._observation_dict_to_device(processed), train=False
+        )
+        checked = exchange.prefill.used == 0
+        if checked:
+            ref = self._observation_from_forward_inputs(inputs, env_name=env_name)
+            self._compare_policy_observations(obs, ref)
+            if getattr(self, "_byte_rgb_verified", False) is not True:
+                raise RuntimeError("Missing byte verification for policy replay")
+        get_logger().info(
+            "Policy replay step=%d card=%d offset=%d checked=%s tokens=%d",
+            self.global_step,
+            exchange.transport.device,
+            exchange.prefill.used,
+            checked,
+            text.shape[1],
+        )
+        return obs
+
+    @staticmethod
+    def _validate_policy_batch(a, b, state, text, mask):
+        if not (
+            a.shape == b.shape == (32, 224, 224, 3)
+            and a.dtype == b.dtype == torch.uint8
+            and state.shape == (32, 32)
+            and state.dtype == torch.float32
+            and text.ndim == 2
+            and text.shape == mask.shape
+            and text.shape[0] == 32
+            and text.shape[1] in (20, 21)
+            and text.dtype in (torch.int32, torch.int64)
+            and mask.dtype == torch.bool
+            and a.device == b.device == state.device == text.device == mask.device
+            and torch.isfinite(state).all().item()
+        ):
+            raise ValueError("Invalid policy replay geometry, device, or state")
+
+    @staticmethod
+    def _compare_policy_observations(obs, ref):
+        from rlinf.models.embodiment.openpi.lane_prefill import _same
+
+        for name in ("state", "tokenized_prompt", "tokenized_prompt_mask"):
+            if not _same(getattr(obs, name), getattr(ref, name)):
+                raise RuntimeError(f"Policy replay mismatch: {name}")
+        for name in ("images", "image_masks"):
+            x, y = getattr(obs, name), getattr(ref, name)
+            if (
+                set(x) != set(IMAGE_KEYS)
+                or x.keys() != y.keys()
+                or not all(_same(x[k], y[k]) for k in IMAGE_KEYS)
+            ):
+                raise RuntimeError(f"Policy replay mismatch: {name}")
+        for name in (
+            "token_ar_mask",
+            "token_loss_mask",
+            "pcd_xyz",
+            "history_time_offsets",
+        ):
+            if (
+                getattr(obs, name, None) is not None
+                or getattr(ref, name, None) is not None
+            ):
+                raise RuntimeError(f"Unexpected policy input: {name}")
+
     def _observation_from_forward_inputs(
         self,
         forward_inputs: dict[str, torch.Tensor],
@@ -882,9 +1000,12 @@ class Pi0RL(EnvIO, Pi0):
         device = chains.device
         io_spec = self._env_io(env_name)
         env_dim = self.action_env_dim if io_spec is None else io_spec.action_env_dim
-        observation = self._observation_from_forward_inputs(
-            forward_inputs, env_name=env_name
-        )
+        if rl_cfg.reuse_policy_inputs:
+            observation = self._policy_replay(forward_inputs, env_name)
+        else:
+            observation = self._observation_from_forward_inputs(
+                forward_inputs, env_name=env_name
+            )
 
         exchange = getattr(self, "vision_exchange", None)
         vision = None

@@ -10186,3 +10186,85 @@ def test_openpi_calibrated_init_reject_value_change(monkeypatch):
     verify.loaded = True
     with pytest.raises(RuntimeError, match="Value head differs"):
         verify.finish(m)
+
+
+@pytest.mark.parametrize("issue", ["valid", "shape", "nan", "dtype", "mask", "length"])
+def test_openpi_policy_replay_geometry(issue):
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    a = torch.zeros((32, 224, 224, 3), dtype=torch.uint8)
+    b = a if issue != "shape" else a[:, :200]
+    state = torch.zeros(32, 32)
+    if issue == "nan":
+        state[3, 0] = float("nan")
+    if issue == "dtype":
+        state = state.bfloat16()
+    t = torch.ones(32, 19 if issue == "length" else 21, dtype=torch.int32)
+    m = t if issue == "mask" else t.bool()
+    if issue == "valid":
+        Pi0RL._validate_policy_batch(a, b, state, t, m)
+    else:
+        with pytest.raises(ValueError):
+            Pi0RL._validate_policy_batch(a, b, state, t, m)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "state",
+        "images",
+        "image_masks",
+        "tokenized_prompt",
+        "tokenized_prompt_mask",
+        "token_loss_mask",
+    ],
+)
+def test_openpi_policy_replay_reject_damage(key):
+    from rlinf.models.embodiment.openpi.tasks.rl import IMAGE_KEYS, Pi0RL
+
+    a = SimpleNamespace(
+        state=torch.zeros(2),
+        tokenized_prompt=torch.arange(2),
+        tokenized_prompt_mask=torch.ones(2, dtype=torch.bool),
+        images={k: torch.ones((2, 3)) for k in IMAGE_KEYS},
+        image_masks={k: torch.ones(2, dtype=torch.bool) for k in IMAGE_KEYS},
+    )
+    b = copy.deepcopy(a)
+    Pi0RL._compare_policy_observations(a, b)
+    if key == "token_loss_mask":
+        b.token_loss_mask = torch.ones(2)
+    elif key in ("images", "image_masks"):
+        getattr(b, key)[IMAGE_KEYS[1]][1] = 0
+    else:
+        getattr(b, key)[1] = 0 if key != "state" else 1e-8
+    with pytest.raises(RuntimeError):
+        Pi0RL._compare_policy_observations(a, b)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "vision_cache_id",
+        "config_name",
+        "device_image_normalization",
+        "paired_rollout",
+        "lane_prefill",
+        "train_expert_only",
+    ],
+)
+def test_openpi_policy_replay_requires_verified_path(key):
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RLConfig
+
+    params = {
+        "vision_cache_id": "test",
+        "config_name": "pi05_libero",
+        "device_image_normalization": True,
+        "paired_rollout": True,
+        "lane_prefill": True,
+        "train_expert_only": True,
+        "reuse_policy_inputs": True,
+    }
+    assert Pi0RLConfig(**params).reuse_policy_inputs
+    params[key] = None
+    with pytest.raises(ValueError, match="validated"):
+        Pi0RLConfig(**params)

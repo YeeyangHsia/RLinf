@@ -269,6 +269,20 @@ class LiberoEnv(gym.Env):
         static_mesh_faces = bool(self.cfg.get("static_mesh_faces", False))
         if static_mesh_faces and not parallel_cameras:
             raise ValueError("Static mesh filtering requires parallel OSMesa cameras.")
+        self.resize_policy_images = bool(self.cfg.get("resize_policy_images", False))
+        if self.resize_policy_images and (
+            not static_mesh_faces
+            or self.is_eval
+            or self.is_libero_mem
+            or self.short_memory is not None
+            or self.cfg.video_cfg.save_video
+            or self.cfg.auto_reset
+            or self.cfg.init_params.camera_heights != 256
+            or self.cfg.init_params.camera_widths != 256
+        ):
+            raise ValueError(
+                "Policy resize requires standard 256px LIBERO-10 PPO without video"
+            )
         self.env = ReconfigureSubprocEnv(
             env_fns,
             is_libero_mem=self.is_libero_mem,
@@ -276,6 +290,7 @@ class LiberoEnv(gym.Env):
             cull_meshes=cull_meshes,
             parallel_cameras=parallel_cameras,
             static_mesh_faces=static_mesh_faces,
+            resize_policy_images=self.resize_policy_images,
         )
 
     def get_env_fns(self) -> list[Callable[[], gym.Env]]:
@@ -875,6 +890,17 @@ class LiberoEnv(gym.Env):
     def _wrap_obs(self, obs_list: Iterable[dict[str, np.ndarray]]) -> dict[str, Any]:
         images_and_states_list = []
         for obs in obs_list:
+            if getattr(self, "resize_policy_images", False):
+                from rlinf.envs.sim.libero.utils import resize_policy_pair
+
+                # Reset uses individual steps, so the final warmup frame is native.
+                if obs["agentview_image"].shape == (256, 256, 3):
+                    obs = resize_policy_pair(obs, verify=True)
+                if any(
+                    obs[k].shape != (224, 224, 3) or obs[k].dtype != np.uint8
+                    for k in ("agentview_image", "robot0_eye_in_hand_image")
+                ):
+                    raise ValueError("Mixed or invalid policy camera geometry")
             images_and_states = self._extract_image_and_state(obs)
             images_and_states_list.append(images_and_states)
 
