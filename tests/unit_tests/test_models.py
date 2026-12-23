@@ -10012,3 +10012,96 @@ def test_openpi_suffix_invalidates_both_widths_and_rechecks_after_sync():
     assert not model._suffix_graphs
     for g in graphs:
         g.manager.destroy.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "field,value", [(0, 5), (1, 3), (2, -1), (2, 16), (3, 32), (4, 532)]
+)
+def test_openpi_vision_invalid_routes(field, value):
+    from rlinf.models.embodiment.openpi.vision_ipc import VisionExchange
+
+    ex = VisionExchange(SimpleNamespace(device=4))
+    rows = torch.tensor([[4, 0, 0, i, 256] for i in range(32)])
+    assert ex.routes(rows, 0) == list(range(32))
+    rows[3, field] = value
+    with pytest.raises(ValueError):
+        ex.routes(rows, 0)
+
+
+def test_openpi_vision_repeated_or_unfinished_batch():
+    from rlinf.models.embodiment.openpi.vision_ipc import VisionExchange
+
+    ex = VisionExchange(SimpleNamespace(device=4))
+    refs = torch.tensor([[4, 0, 0, i, 256] for i in range(32)])
+    ex.step = 0
+    ex.consumed = {8}
+    with pytest.raises(ValueError):
+        ex.routes(refs, 0)
+    refs[:, 1] = 1
+    with pytest.raises(ValueError):
+        ex.routes(refs, 1)
+    ex.consumed = set(range(512))
+    assert ex.routes(refs, 1) == list(range(32))
+    refs[1] = refs[0]
+    with pytest.raises(ValueError):
+        ex.routes(refs, 1)
+    with pytest.raises(ValueError):
+        ex.routes(refs.float(), 1)
+
+
+def test_openpi_vision_finite_and_bitwise():
+    from rlinf.models.embodiment.openpi.vision_ipc import VisionExchange
+
+    a = torch.tensor([0.0, 1.0], dtype=torch.bfloat16)
+    same = VisionExchange.same
+    assert same(a, a.clone())
+    assert not same(a, a.float())
+    assert not same(a, -a.abs().mul(torch.tensor([1.0, -1.0], dtype=a.dtype)))
+    assert not same(a, a.reshape(-1, 1))
+    b = a.clone()
+    b.view(torch.int16)[1] += 1
+    assert not same(a, b)
+    b[0] = float("inf")
+    assert not same(b, b)
+
+
+def test_openpi_vision_reject_dynamic_mask_or_unfrozen_tower():
+    from rlinf.models.embodiment.openpi.modules.model import IMAGE_KEYS
+    from rlinf.models.embodiment.openpi.vision_ipc import VisionExchange
+
+    net = torch.nn.Linear(2, 2).eval().requires_grad_(False)
+    model = SimpleNamespace(
+        img=net,
+        rl_cfg=SimpleNamespace(train_expert_only=True),
+        _config=SimpleNamespace(short_memory=False, pytorch_numerics=False),
+    )
+    obs = SimpleNamespace(
+        images={k: torch.empty(32, 224, 224, 3, device="meta") for k in IMAGE_KEYS},
+        image_masks={k: torch.full((32,), i < 2) for i, k in enumerate(IMAGE_KEYS)},
+    )
+    assert VisionExchange.eligible(model, obs)
+    obs.image_masks[IMAGE_KEYS[2]][1] = True
+    assert not VisionExchange.eligible(model, obs)
+    obs.image_masks[IMAGE_KEYS[2]][1] = False
+    net.train()
+    assert not VisionExchange.eligible(model, obs)
+    net.eval().requires_grad_(True)
+    assert not VisionExchange.eligible(model, obs)
+
+
+def test_openpi_vision_reject_bad_features_and_disable(monkeypatch):
+    from rlinf.models.embodiment.openpi.modules.model import IMAGE_KEYS
+    from rlinf.models.embodiment.openpi.vision_ipc import VisionExchange
+
+    tensor = torch.zeros(32, 256, 1, 2048, dtype=torch.bfloat16)
+    ex = VisionExchange(
+        SimpleNamespace(device=4, fetch=lambda refs, mask: (mask, ((tensor, tensor),)))
+    )
+    monkeypatch.setattr(ex, "eligible", lambda m, o: True)
+    obs = SimpleNamespace(state=torch.zeros(1), images=dict.fromkeys(IMAGE_KEYS))
+    model = SimpleNamespace(
+        global_step=0, img=lambda x: (torch.ones_like(tensor.squeeze(2)), None)
+    )
+    refs = torch.tensor([[4, 0, 0, i, 256] for i in range(32)])
+    assert ex.fetch(model, obs, refs) is None
+    assert not ex.enabled and not ex.consumed

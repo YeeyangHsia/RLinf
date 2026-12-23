@@ -202,7 +202,7 @@ class Pi0(model.BaseModel):
             nn.init.zeros_(self.action_time_mlp_out.bias)
 
     def embed_prefix(
-        self, obs: model.Observation
+        self, obs: model.Observation, *, vision=None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Embed the prefix (images + language + optional point cloud).
 
@@ -271,7 +271,12 @@ class Pi0(model.BaseModel):
                 )
                 image_mask = image_mask[:, -1]
             else:
-                image_tokens, _ = self.img(obs.images[name])
+                if vision is not None and name in vision:
+                    image_tokens = vision[name]
+                else:
+                    image_tokens, _ = self.img(obs.images[name])
+                    if vision is not None:
+                        vision[name] = image_tokens
             tokens.append(image_tokens)
 
             # Image tokens use bidirectional attention
@@ -474,7 +479,7 @@ class Pi0(model.BaseModel):
         return torch.square(v_t - u_t)
 
     def build_prefix_cache(
-        self, observation: model.Observation
+        self, observation: model.Observation, *, vision=None
     ) -> tuple[torch.Tensor, torch.Tensor, tuple]:
         """Embed prefix tokens and run one LLM pass to build the KV cache.
 
@@ -488,7 +493,12 @@ class Pi0(model.BaseModel):
             prefix_mask: (B, prefix_len) bool mask of valid prefix positions.
             kv_cache:    per-layer KV cache to feed into subsequent suffix passes.
         """
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        if vision is None:
+            prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        else:
+            prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(
+                observation, vision=vision
+            )
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = torch.cumsum(prefix_mask.int(), dim=1) - 1
         outputs, kv_cache = self.llm(

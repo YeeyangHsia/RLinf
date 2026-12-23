@@ -1457,6 +1457,9 @@ class MultiStepRolloutWorker(Worker):
                     dagger_beta=dagger_beta,
                 )
                 forward_inputs = result.get("forward_inputs")
+                publish = result.pop("publish_vision", None)
+                if publish is not None:
+                    forward_inputs["vision_ref"] = publish(policy_input.sources)
                 policy_output = self._build_policy_output(actions, result)
             payload = self._build_action_payload(
                 actions,

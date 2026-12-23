@@ -57,6 +57,7 @@ class Pi0RLConfig:
     rl_mode: str = "default"
     config_name: str = ""
     device_image_normalization: bool = False
+    vision_cache_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.rl_mode not in {"default", "art"}:
@@ -172,6 +173,27 @@ class Pi0RL(EnvIO, Pi0):
         )
         self.model_action_dim = self.action_dim
         self.rl_cfg = rl_cfg
+        self.vision_exchange = None
+        if rl_cfg.vision_cache_id:
+            from rlinf.models.embodiment.openpi.vision_ipc import (
+                RolloutPrefixCache,
+                VisionExchange,
+            )
+
+            if not (
+                config.pi05
+                and rl_cfg.train_expert_only
+                and not config.short_memory
+                and not config.pytorch_numerics
+                and rl_cfg.rl_mode == "default"
+                and not rl_cfg.is_nft
+                and rl_cfg.device_image_normalization
+            ):
+                raise ValueError("Vision reuse requires a frozen pi0.5 image tower")
+            transport = RolloutPrefixCache(
+                rl_cfg.vision_cache_id, 1, 1, 2048, torch.bfloat16, capacity=1 << 30
+            )
+            self.vision_exchange = VisionExchange(transport)
         self.global_step = 0
         self._suffix_graphs = {}
         self._suffix_disabled = False
@@ -451,7 +473,19 @@ class Pi0RL(EnvIO, Pi0):
                 generator=rng,
             )
 
-        prefix_out, prefix_mask, kv_cache = self.build_prefix_cache(observation)
+        exchange = getattr(self, "vision_exchange", None)
+        export = exchange is not None and suffix_request is not None
+        vision = (
+            {}
+            if export and not self.training and exchange.eligible(self, observation)
+            else None
+        )
+        if vision is None:
+            prefix_out, prefix_mask, kv_cache = self.build_prefix_cache(observation)
+        else:
+            prefix_out, prefix_mask, kv_cache = self.build_prefix_cache(
+                observation, vision=vision
+            )
         vlm_value = None
         if rl_cfg.add_value_head and rl_cfg.value_after_vlm:
             vlm_value = rl_sampler.value_from_prefix(
@@ -615,12 +649,15 @@ class Pi0RL(EnvIO, Pi0):
                     env_dim=env_dim,
                 )
 
-        return actions, {
+        result = {
             "prev_logprobs": log_probs_picked,
             "prev_values": prev_values,
             "forward_inputs": forward_inputs,
             "model_actions": x_0,
         }
+        if export:
+            result["publish_vision"] = lambda sources: exchange.publish(vision, sources)
+        return actions, result
 
     def _art_anchor(
         self,
@@ -829,9 +866,22 @@ class Pi0RL(EnvIO, Pi0):
             forward_inputs, env_name=env_name
         )
 
-        prefix_out, prefix_mask, kv_cache = self._build_prefix_cache_for_actor(
-            observation
-        )
+        exchange = getattr(self, "vision_exchange", None)
+        vision = None
+        if exchange is not None:
+            with torch.no_grad():
+                vision = exchange.fetch(
+                    self, observation, forward_inputs.get("vision_ref")
+                )
+        if vision is None:
+            prefix_out, prefix_mask, kv_cache = self._build_prefix_cache_for_actor(
+                observation
+            )
+        else:
+            with torch.no_grad():
+                prefix_out, prefix_mask, kv_cache = self.build_prefix_cache(
+                    observation, vision=vision
+                )
 
         timesteps = rl_sampler.get_timesteps(self.num_steps, device)
         if rl_cfg.joint_logprob:
