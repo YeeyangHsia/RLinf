@@ -5,10 +5,11 @@ RLinf offers two complementary tools for understanding performance, aimed at
 different levels:
 
 - **GPU profiling** (``cluster.profiling``): low-level, system profiling of
-  *individual* worker processes. It wraps selected worker groups with a
-  backend-specific profiler (``nsys``/``rocprof-sys``) to capture CUDA kernels,
-  memory traffic, NVTX ranges, and CPU activity. Use it to answer "what is one
-  GPU/process doing, kernel by kernel?".
+  *individual* worker processes. It profiles selected worker groups with a
+  backend-specific profiler (``nsys``, ``rocprof-sys``, or ``torch_npu`` on
+  Ascend) to capture kernels, memory traffic, annotated ranges, and CPU
+  activity. Use it to answer "what is one GPU/process doing, kernel by
+  kernel?".
 - **Tracing** (``cluster.tracer``): a lightweight, high-level timeline of RLinf's
   own timed sections *across all workers and the runner* — steps, phases, and
   worker RPCs such as ``generate``, ``run_training``, and ``interact``. It has
@@ -18,11 +19,12 @@ different levels:
 The two are independent and can be enabled together. The rest of this page
 covers GPU profiling; see `Tracing`_ at the end for tracing.
 
-RLinf supports wrapping selected worker groups with a backend-specific profiler
-command. The backend is selected by the required ``backend`` field:
+RLinf profiles selected worker groups with a backend-specific profiler. The
+backend is selected by the required ``backend`` field:
 
 - ``nsight`` — NVIDIA Nsight Systems (``nsys profile``)
 - ``rocprof_sys`` — AMD ROCm Systems Profiler (``rocprof-sys-python``)
+- ``msprof`` — Ascend NPU (``torch_npu`` profiler inside each worker)
 
 All backends share the same common fields (``enabled``, ``worker_groups``,
 ``steps``, ``output_dir``). Backend-specific options live under their own keys.
@@ -41,8 +43,10 @@ Add the profiling preset to ``defaults`` in your YAML:
      - profile/default@cluster.profiling
 
 The corresponding config file is ``examples/embodiment/config/profile/default.yaml``.
-To switch backends, override ``cluster.profiling.backend`` in your main YAML or on
-the Hydra CLI (see the backend-specific sections below).
+On Ascend NPU nodes use ``profile/msprof@cluster.profiling`` instead; its config
+file is ``examples/embodiment/config/profile/msprof.yaml``. Both presets are
+starting points, so adjust ``worker_groups`` and the backend options described
+below.
 
 
 Common Fields
@@ -399,6 +403,61 @@ RLinf automatically derives ``ROCPROFSYS_OUTPUT_PATH`` and
 ``ROCPROFSYS_OUTPUT_PREFIX`` from ``output_dir``; values provided in ``env``
 take precedence.
 
+Ascend NPU (``backend: msprof``)
+--------------------------------
+
+On Ascend NPU nodes the profiler runs inside each worker process through
+``torch_npu`` and collects CANN data: AI Core and AI CPU operators, ACL and
+runtime calls, memory copies, and HCCL communication. Nothing wraps the worker
+command, so the common fields select the groups, steps, and output directory.
+
+Minimal Configuration
+~~~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: yaml
+
+   cluster:
+     profiling:
+       backend: msprof
+       enabled: true
+       worker_groups: [ActorGroup, RolloutGroup]
+       steps: [0]
+       level: "1"
+       output_dir: ${runner.logger.log_path}/profiling
+
+Backend Options
+~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 20 60
+
+   * - Field
+     - Default
+     - Description
+   * - ``level``
+     - ``"1"``
+     - CANN profiler level: ``none``, ``0``, ``1``, or ``2``. ``1`` adds AI Core pipeline utilization and ``2`` collects CANN's fuller metric set; each level costs more wall time and disk.
+   * - ``l2_cache``
+     - ``false``
+     - Collect L2 cache sampling. Increases the overhead.
+
+Each profiled worker writes one
+``<worker>_<pid>_step<step>_<timestamp>_ascend_pt`` directory under
+``output_dir``. Set ``output_dir`` to ``${runner.logger.log_path}/profiling``
+to keep the profile inside the run's log directory. CANN accepts only letters,
+digits, and ``._~ /-`` in the path; other characters, such as the colon in a
+timestamped log directory, are replaced with ``-``. Open the directory in
+MindStudio Insight to read the timeline and the per-operator summaries.
+
+.. note::
+
+   Export runs when the profiling window closes, after the last profiled step,
+   and blocks that step's finish. Start with ``level: "1"``, one worker group,
+   and one step. The first step also contains model initialization and
+   compilation, so profile a later step for steady-state numbers.
+
+
 Recommended Workflow
 ------------------------------
 
@@ -427,6 +486,12 @@ AMD first pass:
 
 - Verify ``rocprof-sys-python`` is on ``PATH`` in each worker's environment.
 - Check ``output_dir`` for ``.json`` or binary trace files after the run.
+
+Ascend first pass:
+
+- Start with ``profile/msprof@cluster.profiling``, or the minimal configuration above.
+- Profile ``ActorGroup`` only for the first run, with ``level: "1"``.
+- Pick a step after the first one, so model initialization and compilation stay out of the trace.
 
 
 Tracing

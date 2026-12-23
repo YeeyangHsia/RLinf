@@ -202,7 +202,7 @@ class Pi0(model.BaseModel):
             nn.init.zeros_(self.action_time_mlp_out.bias)
 
     def embed_prefix(
-        self, obs: model.Observation
+        self, obs: model.Observation, *, vision=None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Embed the prefix (images + language + optional point cloud).
 
@@ -221,6 +221,7 @@ class Pi0(model.BaseModel):
         image_names = [name for name in model.IMAGE_KEYS if name in obs.images]
         image_names.extend(name for name in obs.images if name not in model.IMAGE_KEYS)
         current_only_by_camera = {}
+        active_camera = None
         if self._config.short_memory:
             history_names = [
                 name
@@ -236,8 +237,31 @@ class Pi0(model.BaseModel):
                     ]
                 ).tolist()
                 current_only_by_camera = dict(zip(history_names, current_only))
+        elif (
+            not getattr(self._config, "pytorch_numerics", False)
+            and not getattr(getattr(self, "rlt_cfg", None), "use_rlt", False)
+            and image_names
+        ):
+            # An all-masked camera adds no valid tokens: its queries and keys are
+            # masked out of attention and its positions contribute nothing. Skip
+            # its vision encoder and token slots instead of paying for them.
+            # Transfer all camera decisions together.
+            active_camera = dict(
+                zip(
+                    image_names,
+                    torch.stack(
+                        [
+                            obs.image_masks[name].bool().reshape(-1).any()
+                            for name in image_names
+                        ]
+                    ).tolist(),
+                    strict=True,
+                )
+            )
         for name in image_names:
             image_mask = obs.image_masks[name]
+            if active_camera is not None and not active_camera[name]:
+                continue
             if self._config.short_memory:
                 image_tokens, _ = self.img(
                     obs.images[name],
@@ -247,7 +271,12 @@ class Pi0(model.BaseModel):
                 )
                 image_mask = image_mask[:, -1]
             else:
-                image_tokens, _ = self.img(obs.images[name])
+                if vision is not None and name in vision:
+                    image_tokens = vision[name]
+                else:
+                    image_tokens, _ = self.img(obs.images[name])
+                    if vision is not None:
+                        vision[name] = image_tokens
             tokens.append(image_tokens)
 
             # Image tokens use bidirectional attention
@@ -450,7 +479,7 @@ class Pi0(model.BaseModel):
         return torch.square(v_t - u_t)
 
     def build_prefix_cache(
-        self, observation: model.Observation
+        self, observation: model.Observation, *, vision=None
     ) -> tuple[torch.Tensor, torch.Tensor, tuple]:
         """Embed prefix tokens and run one LLM pass to build the KV cache.
 
@@ -464,7 +493,12 @@ class Pi0(model.BaseModel):
             prefix_mask: (B, prefix_len) bool mask of valid prefix positions.
             kv_cache:    per-layer KV cache to feed into subsequent suffix passes.
         """
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        if vision is None:
+            prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        else:
+            prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(
+                observation, vision=vision
+            )
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = torch.cumsum(prefix_mask.int(), dim=1) - 1
         outputs, kv_cache = self.llm(
@@ -473,6 +507,22 @@ class Pi0(model.BaseModel):
             mask=prefix_attn_mask,
         )
         return outputs[0], prefix_mask, kv_cache
+
+    def _suffix_inputs(self, observation, x_t, t_tensor, prefix_mask):
+        """Build the step-dependent inputs separately from the action transformer."""
+        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+            observation, x_t, t_tensor
+        )
+        suffix_len = suffix_tokens.shape[1]
+        suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+        prefix_to_suffix_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_len)
+        full_attn_mask = torch.cat([prefix_to_suffix_mask, suffix_attn_mask], dim=-1)
+        suffix_positions = (
+            torch.sum(prefix_mask, dim=-1)[:, None]
+            + torch.cumsum(suffix_mask.int(), dim=-1)
+            - 1
+        )
+        return suffix_tokens, suffix_positions, full_attn_mask, adarms_cond
 
     def run_suffix(
         self,
@@ -487,17 +537,8 @@ class Pi0(model.BaseModel):
         Returns the action-expert hidden states sliced to the last
         ``action_horizon`` positions: (B, action_horizon, action_expert_width).
         """
-        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-            observation, x_t, t_tensor
-        )
-        suffix_len = suffix_tokens.shape[1]
-        suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-        prefix_to_suffix_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_len)
-        full_attn_mask = torch.cat([prefix_to_suffix_mask, suffix_attn_mask], dim=-1)
-        suffix_positions = (
-            torch.sum(prefix_mask, dim=-1)[:, None]
-            + torch.cumsum(suffix_mask.int(), dim=-1)
-            - 1
+        suffix_tokens, suffix_positions, full_attn_mask, adarms_cond = (
+            self._suffix_inputs(observation, x_t, t_tensor, prefix_mask)
         )
         outputs, _ = self.llm(
             [None, suffix_tokens],

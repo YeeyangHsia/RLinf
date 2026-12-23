@@ -18,6 +18,7 @@ import queue
 import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Union
 
 from omegaconf.dictconfig import DictConfig
@@ -54,6 +55,17 @@ if TYPE_CHECKING:
         AsyncMultiStepRolloutWorker,
     )
     from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+
+def launch_components(parallel, *factories):
+    """Join independent Ray launches in declaration order before binding consumers."""
+    if not parallel:
+        return tuple(fn() for fn in factories)
+    with ThreadPoolExecutor(
+        max_workers=len(factories), thread_name_prefix="launch"
+    ) as pool:
+        futures = [pool.submit(fn) for fn in factories]
+        return tuple(future.result() for future in futures)
 
 
 class EmbodiedRunner:
@@ -99,14 +111,10 @@ class EmbodiedRunner:
             else None
         )
 
-        # Data channels
-        self.env_channel = Channel.create("Env")
-        self.rollout_channel = Channel.create("Rollout")
-        # Trajectory assembly runs on the channel worker, so neither the env
-        # nor the rollout worker has to hold partial trajectory state.
-        self.actor_channel = None
-        if self.cfg.env.get("train") is not None:
-            self.actor_channel = Channel.create(
+        def actor_channel():
+            if self.cfg.env.get("train") is None:
+                return None
+            return Channel.create(
                 "Actor",
                 collector=select_trajectory_collector(self.cfg),
                 dispatcher=select_trajectory_dispatcher(self.cfg),
@@ -114,6 +122,42 @@ class EmbodiedRunner:
                 producers=[self.rollout],
                 consumers=[self.actor],
             )
+
+        # Only issue RPCs after all worker groups have registered. The channel
+        # hooks need group metadata, not initialized policies or simulators.
+        self._channel_init = None
+        if self.cfg.runner.get("overlap_channel_init", False):
+            if (
+                not self.cfg.runner.get("overlap_group_launch", False)
+                or not self.cfg.runner.get("overlap_actor_init", False)
+                or self.reward is not None
+                or self.critic is not None
+                or self.cfg.runner.get("resume_dir", None) is not None
+                or self.cfg.rollout.get("enable_offload", True)
+                or self.cfg.actor.get("enable_offload", True)
+            ):
+                raise ValueError(
+                    "Channel overlap requires fresh, parallel resident groups"
+                )
+            start = time.monotonic_ns()
+            handles = (
+                self.rollout.init_worker(),
+                self.env.init_worker(),
+                self.actor.init_worker(),
+            )
+            submitted = time.monotonic_ns()
+
+        # All producer and consumer groups have registered at this point.
+        self.env_channel, self.rollout_channel, self.actor_channel = launch_components(
+            self.cfg.runner.get("overlap_group_launch", False),
+            lambda: Channel.create("Env"),
+            lambda: Channel.create("Rollout"),
+            actor_channel,
+        )
+        if self.cfg.runner.get("overlap_channel_init", False):
+            if self.actor_channel is None:
+                raise ValueError("Missing training channel")
+            self._channel_init = (start, submitted, time.monotonic_ns(), handles)
         if self.reward is not None:
             self.reward_channel = Channel.create("Reward")
         else:
@@ -180,16 +224,56 @@ class EmbodiedRunner:
         )
 
     def init_workers(self):
-        # create worker in order to decrease the maximum memory usage
-        rollout_handle = self.rollout.init_worker()
-        env_handle = self.env.init_worker()
+        # The default serial order limits peak memory. Only overlap independent
+        # groups for a fresh run with resident models and no reward worker.
+        parallel = bool(self.cfg.runner.get("overlap_actor_init", False))
+        if parallel and (
+            self.reward is not None
+            or self.cfg.runner.get("resume_dir", None) is not None
+            or self.cfg.actor.get("enable_offload", True)
+            or self.cfg.rollout.get("enable_offload", True)
+        ):
+            raise ValueError(
+                "Overlapping actor initialization requires fresh, resident models and no reward worker."
+            )
+
+        pending = getattr(self, "_channel_init", None)
+        if self.cfg.runner.get("overlap_channel_init", False):
+            if pending is None or not parallel:
+                raise RuntimeError(
+                    "Channel initialization already consumed or not submitted"
+                )
+            self._channel_init = None
+            start, submitted, connected, handles = pending
+            rollout_handle, env_handle, actor_handle = handles
+            started = start / 1e9
+        else:
+            started = time.monotonic()
+            rollout_handle = self.rollout.init_worker()
+            env_handle = self.env.init_worker()
+            actor_handle = self.actor.init_worker() if parallel else None
 
         if self.reward is not None:
             self.reward.init_worker().wait()
 
         rollout_handle.wait()
         env_handle.wait()
-        self.actor.init_worker().wait()
+        if actor_handle is None:
+            actor_handle = self.actor.init_worker()
+        actor_handle.wait()
+        if pending is not None:
+            self.logger.info(
+                "Channel overlap start=%d submitted=%d connected=%d initialized=%d groups=3 channels=3",
+                start,
+                submitted,
+                connected,
+                time.monotonic_ns(),
+            )
+        if parallel:
+            self.logger.info(
+                "Concurrent actor, rollout and environment initialization finished in %.3f s",
+                time.monotonic() - started,
+            )
 
         resume_dir = self.cfg.runner.get("resume_dir", None)
         if resume_dir is None:
@@ -369,15 +453,19 @@ class EmbodiedRunner:
         actor_rollout_metrics: list[dict],
         actor_training_metrics: list[dict],
         eval_metrics: dict,
+        collected_durations: tuple | None = None,
     ) -> None:
         time_metrics = self.timer.consume_durations()
         time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
-        env_time_metrics, env_time_metrics_per_rank = env_handle.consume_durations(
-            return_per_rank=True
-        )
-        rollout_time_metrics, rollout_time_metrics_per_rank = (
-            rollout_handle.consume_durations(return_per_rank=True)
-        )
+        if collected_durations is None:
+            collected_durations = (
+                env_handle.consume_durations(return_per_rank=True),
+                rollout_handle.consume_durations(return_per_rank=True),
+            )
+        (
+            (env_time_metrics, env_time_metrics_per_rank),
+            (rollout_time_metrics, rollout_time_metrics_per_rank),
+        ) = collected_durations
         actor_time_metrics, actor_time_metrics_per_rank = (
             actor_training_handle.consume_durations(return_per_rank=True)
         )
@@ -503,7 +591,145 @@ class EmbodiedRunner:
         self.env.stop_profile().wait()
         self.logger.info(f"Closed profiling window at step {step_idx}")
 
+    def _validate_paired_rollout(self) -> None:
+        """Require a fixed independent rollout window, with no mid-window callbacks."""
+        cfg = self.cfg
+        pi = cfg.actor.model.openpi
+        if not (
+            self.global_step == 0
+            and self.max_steps > 0
+            and self.max_steps % 2 == 0
+            and self.weight_sync_interval == 2
+            and self.overlap_env_bootstrap
+            and not cfg.runner.get("use_training_pipeline", False)
+            and not cfg.runner.resume_dir
+            and not cfg.runner.ckpt_path
+            and cfg.runner.val_check_interval == cfg.runner.save_interval == -1
+            and self.reward is None
+            and self.critic is None
+            and not self._profile_all_steps
+            and not self._profile_steps
+            and not cfg.actor.enable_offload
+            and not cfg.rollout.enable_offload
+            and cfg.rollout.pipeline_stage_num == 1
+            and not cfg.rollout.recompute_logprobs
+            and cfg.env.train.rollout_epoch == 1
+            and cfg.env.train.task_suite_name == "libero_10"
+            and cfg.env.train.total_num_envs == cfg.actor.global_batch_size == 128
+            and cfg.env.train.max_steps_per_rollout_epoch == 160
+            and cfg.actor.micro_batch_size == 32
+            and cfg.algorithm.update_epoch == 1
+            and pi.action_chunk == 10
+            and pi.config_name == "pi05_libero"
+            and pi.train_expert_only
+            and pi.vision_cache_id
+        ):
+            raise ValueError(
+                "Paired rollout requires the verified two-step LIBERO schedule"
+            )
+
+    def _launch_paired_rollout(self, step: int):
+        if step % 2:
+            self.rollout.set_global_step(step).wait()
+            self.env.set_global_step(step).wait()
+        start = time.monotonic_ns()
+        env = self.env.interact(
+            input_channel=self.env_channel,
+            rollout_channel=self.rollout_channel,
+            reward_channel=self.reward_channel,
+        )
+        rollout = self.rollout.generate(
+            input_channel=self.rollout_channel,
+            output_channel=self.env_channel,
+            actor_channel=self.actor_channel,
+        )
+        return env, rollout, start
+
+    def _run_paired_rollout(self):
+        """Overlap only within a weight version. Actor updates remain sequential."""
+        self._validate_paired_rollout()
+        start_time = time.time()
+        pending = None
+        for step in range(self.max_steps):
+            begin = time.monotonic_ns()
+            if self.global_step != step or (pending is not None) != bool(step % 2):
+                raise RuntimeError("Paired rollout lost its step boundary")
+            self.actor.set_global_step(step).wait()
+            with self.timer("step", trace_args={"step_idx": step}):
+                with self.timer("sync_weights"):
+                    if step % 2 == 0:
+                        self.rollout.set_global_step(step).wait()
+                        self.env.set_global_step(step).wait()
+                        self.update_rollout_weights()
+                synced = time.monotonic_ns()
+                with self.timer("generate_rollouts"):
+                    if pending is None:
+                        pending = self._launch_paired_rollout(step)
+                    env_handle, rollout_handle, launched = pending
+                    pending = None
+                    self.actor.recv_rollout_trajectories(
+                        input_channel=self.actor_channel
+                    ).wait()
+                    rollout_handle.wait()
+                    env_handle.wait()
+                    # Worker timers are drained group-wide, so snapshot both groups
+                    # before reusing them. A late drain would wait for the next step.
+                    durations = (
+                        env_handle.consume_durations(return_per_rank=True),
+                        rollout_handle.consume_durations(return_per_rank=True),
+                    )
+                received = time.monotonic_ns()
+                with self.timer("cal_adv_and_returns"):
+                    actor_rollout_metrics = (
+                        self.actor.compute_advantages_and_returns().wait()
+                    )
+                with self.timer("actor_training"):
+                    training = time.monotonic_ns()
+                    actor_handle = self.actor.run_training()
+                    if step + 1 < self.max_steps:
+                        bootstrap = self.env.prefetch_train_bootstrap(
+                            rollout_channel=self.rollout_channel,
+                        )
+                        if step % 2 == 0:
+                            bootstrap.wait()
+                            pending = self._launch_paired_rollout(step + 1)
+                    actor_training_metrics = actor_handle.wait()
+                    trained = time.monotonic_ns()
+                    if step % 2 and step + 1 < self.max_steps:
+                        bootstrap.wait()
+                self.global_step += 1
+                eval_metrics = self._maybe_eval_and_checkpoint(step)
+            end = time.monotonic_ns()
+            self.logger.info(
+                "Paired rollout step=%d version=%d begin=%d synced=%d launched=%d received=%d training=%d trained=%d end=%d",
+                step,
+                step - step % 2,
+                begin,
+                synced,
+                launched,
+                received,
+                training,
+                trained,
+                end,
+            )
+            self._log_step_metrics(
+                step=step,
+                start_time=start_time,
+                start_step=0,
+                env_handle=env_handle,
+                rollout_handle=rollout_handle,
+                actor_training_handle=actor_handle,
+                reward_handle=None,
+                actor_rollout_metrics=actor_rollout_metrics,
+                actor_training_metrics=actor_training_metrics,
+                eval_metrics=eval_metrics,
+                collected_durations=durations,
+            )
+        self._finish_run()
+
     def run(self):
+        if self.cfg.actor.model.get("openpi", {}).get("paired_rollout", False):
+            return self._run_paired_rollout()
         if self.cfg.runner.get("use_training_pipeline", False):
             return self.run_pipeline()
 

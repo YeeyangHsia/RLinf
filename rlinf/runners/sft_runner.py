@@ -52,6 +52,19 @@ class SFTRunner:
         self.consumed_samples = 0
         # the step here is GRPO step
         self.global_step = 0
+
+        # Step-gated profiling: ``cluster.profiling.steps`` lists the global step
+        # indices to capture; an absent ``steps`` profiles every step.
+        profiling_cfg = cfg.cluster.get("profiling", None)
+        profiling_enabled = profiling_cfg is not None and bool(
+            profiling_cfg.get("enabled", True)
+        )
+        profile_steps = profiling_cfg.get("steps", None) if profiling_enabled else None
+        self._profile_all_steps = profiling_enabled and profile_steps is None
+        self._profile_steps: set[int] | None = (
+            {int(step) for step in profile_steps} if profile_steps is not None else None
+        )
+
         early_stop_cfg = cfg.runner.get("early_stop", None)
         self.early_stop = (
             EarlyStopController(early_stop_cfg) if early_stop_cfg is not None else None
@@ -79,6 +92,21 @@ class SFTRunner:
         )
         self.actor.load_checkpoint(actor_checkpoint_path).wait()
 
+    def _should_profile_step(self, step_idx: int) -> bool:
+        return self._profile_all_steps or (
+            self._profile_steps is not None and step_idx in self._profile_steps
+        )
+
+    def _open_profiling_window(self, step_idx: int) -> None:
+        """Dispatch ``start_profile`` to the actor group for this step."""
+        logger.info(f"Opening profiling window at step {step_idx}")
+        self.actor.start_profile(step_idx).wait()
+
+    def _close_profiling_window(self, step_idx: int) -> None:
+        """Dispatch ``stop_profile`` to the actor group."""
+        self.actor.stop_profile().wait()
+        logger.info(f"Closed profiling window at step {step_idx}")
+
     def run(self) -> None:
         start_step = self.global_step
         global_pbar = tqdm(
@@ -92,9 +120,20 @@ class SFTRunner:
                 # set global step
                 self.actor.set_global_step(self.global_step)
 
+            profiled_step = (
+                self.global_step
+                if self._should_profile_step(self.global_step)
+                else None
+            )
+            if profiled_step is not None:
+                self._open_profiling_window(profiled_step)
+
             with self.timer("step"):
                 actor_handle: Handle = self.actor.run_training()
                 actor_metrics = actor_handle.wait()
+
+                if profiled_step is not None:
+                    self._close_profiling_window(profiled_step)
 
                 self.global_step += 1
 

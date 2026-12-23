@@ -1,0 +1,5 @@
+backend: msprof
+enabled: true
+worker_groups: [ActorGroup, RolloutGroup]
+level: "1"
+l2_cache: false

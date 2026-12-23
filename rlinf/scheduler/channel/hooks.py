@@ -234,6 +234,12 @@ class LeastLoadedDispatcher(_DealingDispatcher):
         if not self._consumers:
             return None
         counts = self.counts((key, getattr(item, "dispatch_group", None)))
+        rank = getattr(item, "_dispatch_rank", None)
+        if rank is not None:
+            for consumer in self._consumers:
+                if consumer.rsplit(":", 1)[-1] == str(rank):
+                    counts[consumer] += 1
+                    return consumer
         consumer = min(self._consumers, key=lambda name: (counts[name], name))
         counts[consumer] += 1
         return consumer

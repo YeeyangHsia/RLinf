@@ -15,6 +15,7 @@
 import asyncio
 import copy
 import gc
+import random
 import time
 from dataclasses import replace
 from typing import Any, Callable, Collection, Hashable, Iterable, Literal, Optional
@@ -71,6 +72,10 @@ class MultiStepRolloutWorker(Worker):
     # Class-level defaults for unit tests built with ``object.__new__``.
     _model_env_names: frozenset[str] = frozenset()
     _evaluate_task: asyncio.Task | None = None
+    _reuse_bootstrap = False
+    _rollout_suffix_graph = False
+    _reuse_failed = False
+    _reuse_checked: tuple[int, int] | None = None
 
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
@@ -125,6 +130,16 @@ class MultiStepRolloutWorker(Worker):
         )
         self.batch_bootstrap_inference = bool(
             self.cfg.rollout.get("batch_bootstrap_inference", False)
+        )
+        self._reuse_bootstrap = (
+            self.cfg.rollout.get("reuse_current_openpi_value", False) is True
+            and self.cfg.rollout.get("pipeline_stage_num", 1) == 1
+            and self.model_cfg.get("model_type") == SupportedModel.OPENPI.value
+        )
+        self._rollout_suffix_graph = (
+            self.cfg.rollout.get("openpi_suffix_graph", False) is True
+            and self.cfg.rollout.get("pipeline_stage_num", 1) == 1
+            and self.model_cfg.get("model_type") == SupportedModel.OPENPI.value
         )
         self.value_only_bootstrap = bool(
             self.cfg.rollout.get("value_only_bootstrap", False)
@@ -222,7 +237,13 @@ class MultiStepRolloutWorker(Worker):
             )
 
         if self.cfg.rollout.get("seed", None) is not None:
-            torch.manual_seed(int(self.cfg.rollout.seed) + self._rank)
+            seed = int(self.cfg.rollout.seed) + self._rank
+            random.seed(seed)
+            np.random.seed(seed % (2**32))
+            torch.manual_seed(seed)
+            self.torch_platform.manual_seed(seed)
+            if hasattr(self.torch_platform, "manual_seed_all"):
+                self.torch_platform.manual_seed_all(seed)
         self.hf_model: BasePolicy = get_model(rollout_model_config)
         if self.value_only_bootstrap and getattr(
             type(self.hf_model), "predict_value_batch", None
@@ -768,6 +789,23 @@ class MultiStepRolloutWorker(Worker):
                 intervene_requested=request.intervene_flags,
                 expert_model=self.expert_model,
             )
+        if (
+            self._rollout_suffix_graph
+            and mode == "train"
+            and not self.enable_dagger
+            and not self.enable_prefix
+            and not self.enable_rlt
+            and not request.is_last
+            and len(request.sources) == 1
+            and request.sources[0].size == 32
+            and request.sources[0].offset == 0
+            and request.sources[0].key.stage_id == 0
+        ):
+            key = request.sources[0].key
+            policy_kwargs = {
+                **(policy_kwargs or {}),
+                "suffix_request": (key.step_id, key.chunk_id, int(self.version)),
+            }
         return self.predict(
             request.obs,
             mode=mode,
@@ -897,6 +935,118 @@ class MultiStepRolloutWorker(Worker):
             return self.hf_model.supports_value_only_bootstrap()
         return callable(getattr(self.hf_model, "predict_value_batch", None))
 
+    @staticmethod
+    def _consume_openpi_draws(model, size, stream=random, generator=None):
+        """Mirror Pi0RL._predict_train for a default, non-joint SDE request."""
+        shape = (size, model.action_horizon, model.model_action_dim)
+        kwargs = {
+            "device": model.device,
+            "dtype": torch.float32,
+            "generator": generator,
+        }
+        torch.randn(*shape, **kwargs)
+        hi = model.num_steps - (2 if model.rl_cfg.ignore_last else 1)
+        stream.randint(0, max(hi, 0))
+        for _ in range(model.num_steps):
+            torch.randn(shape, **kwargs)
+
+    def _reuse_current_bootstrap(self, request, value, obs, fields):
+        """Only reuse this request's value for its attached, identical observation."""
+        if (
+            self._reuse_failed
+            or value is None
+            or obs is None
+            or request.is_last
+            or not request.requires_inference
+            or len(request.sources) != 1
+            or len(request.env_parts) != 1
+            or self.enable_dagger
+            or self.enable_prefix
+            or self.enable_rlt
+            or self.prefix_runtime is not None
+            or self.rlt_feature_model is not None
+            or self.value_only_bootstrap
+            or set(fields or {}) - {"unnorm_key", "env_name"}
+        ):
+            return None
+        part = request.env_parts[0]
+        src = request.sources[0]
+        key = src.key
+        if (
+            part is None
+            or not part.requires_inference
+            or part.next_obs is not None
+            or key.chunk_id < 1
+            or key.stage_id != 0
+            or src.offset != 0
+            or src.size != 32
+            or list(request.request_sizes) != [src.size]
+            or part.sources
+            != [replace(src, key=replace(key, chunk_id=key.chunk_id - 1))]
+            or value.shape != (src.size, 1)
+            or value.dtype != torch.float32
+            or value.device.type != "cpu"
+        ):
+            return None
+        model = self.hf_model
+        cfg = getattr(model, "rl_cfg", None)
+        if (
+            cfg is None
+            or not cfg.add_value_head
+            or not cfg.value_after_vlm
+            or cfg.noise_method != "flow_sde"
+            or cfg.rl_mode != "default"
+            or cfg.is_nft
+            or cfg.joint_logprob
+            or model.training
+            or model.device.type != "npu"
+            or model.num_steps != 5
+        ):
+            return None
+        tag = f"step={key.step_id} epoch={key.epoch_id} env={key.env_rank} chunk={key.chunk_id}"
+        epoch = (key.step_id, key.epoch_id)
+        if self._reuse_checked != epoch:
+            # Run the original prediction once per step. The expected RNG state
+            # is computed on private generators, never by rewinding the worker.
+            shadow = random.Random(0)
+            shadow.setstate(random.getstate())
+            npu = torch.Generator(device=model.device)
+            npu.set_state(torch.npu.get_rng_state(model.device))
+            host = torch.get_rng_state()
+            np_before = np.random.get_state()
+            self._consume_openpi_draws(model, src.size, shadow, npu)
+            start = time.perf_counter()
+            result = self._predict_bootstrap(obs, fields)
+            ref = result["prev_values"].detach().cpu().contiguous()
+            elapsed = time.perf_counter() - start
+            same = (
+                ref.shape == value.shape
+                and ref.dtype == value.dtype
+                and torch.equal(
+                    ref.view(torch.int32), value.contiguous().view(torch.int32)
+                )
+                and torch.isfinite(ref).all().item()
+            )
+            np_after = np.random.get_state()
+            rng = (
+                shadow.getstate() == random.getstate()
+                and torch.equal(npu.get_state(), torch.npu.get_rng_state(model.device))
+                and torch.equal(host, torch.get_rng_state())
+                and np_before[0] == np_after[0]
+                and np.array_equal(np_before[1], np_after[1])
+                and np_before[2:] == np_after[2:]
+            )
+            self._reuse_failed = not (same and rng)
+            if not self._reuse_failed:
+                self._reuse_checked = epoch
+            self.log_info(
+                f"Bootstrap parity {tag} exact={same} rng={rng} rows={src.size} reference_s={elapsed:.6f}"
+            )
+            return result
+        self._consume_openpi_draws(model, src.size)
+        self.log_info(f"Bootstrap reused {tag} rows={src.size}")
+        return {"prev_values": value.clone()}
+
     def _predict_bootstrap(
         self, env_obs: dict[str, Any], policy_kwargs: dict[str, Any] | None = None
     ) -> dict[str, Any]:
@@ -968,6 +1118,7 @@ class MultiStepRolloutWorker(Worker):
         forward_inputs: dict[str, Any] | None,
         actor_channel: Channel,
         policy_kwargs: dict[str, Any] | None = None,
+        current_value: torch.Tensor | None = None,
     ) -> None:
         """Complete attached environment parts without duplicating request data.
 
@@ -1010,6 +1161,10 @@ class MultiStepRolloutWorker(Worker):
             else [None] * part_count
         )
         bootstrap_results = [None] * part_count
+        if self._reuse_bootstrap and part_count == 1 and current_value is not None:
+            bootstrap_results[0] = self._reuse_current_bootstrap(
+                policy_input, current_value, policy_observations[0], policy_kwargs
+            )
         if (
             self.batch_bootstrap_inference
             and not (self.enable_prefix or self.enable_rlt)
@@ -1302,6 +1457,9 @@ class MultiStepRolloutWorker(Worker):
                     dagger_beta=dagger_beta,
                 )
                 forward_inputs = result.get("forward_inputs")
+                publish = result.pop("publish_vision", None)
+                if publish is not None:
+                    forward_inputs["vision_ref"] = publish(policy_input.sources)
                 policy_output = self._build_policy_output(actions, result)
             payload = self._build_action_payload(
                 actions,
@@ -1378,7 +1536,13 @@ class MultiStepRolloutWorker(Worker):
             actor_channel.put(trajectory_part, async_op=True)
             # Attached parts close previously executed chunks.
             self._publish_env_parts(
-                policy_input, forward_inputs, actor_channel, dict(policy_fields)
+                policy_input,
+                forward_inputs,
+                actor_channel,
+                dict(policy_fields),
+                current_value=policy_output.prev_values
+                if self._reuse_bootstrap and policy_output is not None
+                else None,
             )
 
     def _publish_final_inputs(

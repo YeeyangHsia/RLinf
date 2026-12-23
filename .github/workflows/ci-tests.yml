@@ -236,6 +236,9 @@ jobs:
               - 'rlinf/runners/supermimic_runner.py'
               - 'rlinf/runners/embodied_eval_runner.py'
               - 'rlinf/runners/embodied_runner.py'
+              # test_sft_runner.py imports the SFT runner directly.
+              - 'rlinf/runners/sft_runner.py'
+              - 'tests/unit_tests/test_sft_runner.py'
               - 'toolkits/supermimic/**'
               - 'examples/embodiment/config/env/g1_mimic.yaml'
               - 'examples/embodiment/config/model/supermimic.yaml'

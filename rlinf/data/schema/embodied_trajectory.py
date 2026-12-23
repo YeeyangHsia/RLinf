@@ -534,10 +534,18 @@ class RolloutOutput(AccumulatorOutput):
     ) -> Iterator[CollectedItem]:
         """Split each source's trajectory into its shards."""
         # Stable source ordering makes output independent of arrival timing.
-        for (env_rank, _), accumulator in sorted(accumulators.items()):
+        for (env_rank, stage_id), accumulator in sorted(accumulators.items()):
             trajectory = accumulator.to_trajectory()
-            trajectory.env_name = self._geometry.spec(env_rank).name
-            for shard in trajectory.split(self._geometry.shards_per_source(env_rank)):
+            spec = self._geometry.spec(env_rank)
+            trajectory.env_name = spec.name
+            shards_per_source = self._geometry.shards_per_source(env_rank)
+            source_index = (
+                env_rank - spec.ranks.start
+            ) * self._geometry.stage_num + stage_id
+            shards = trajectory.split(shards_per_source)
+            for shard_index, shard in enumerate(shards):
+                global_index = source_index * shards_per_source + shard_index
+                shard._dispatch_rank = global_index % self._geometry.actor_world_size
                 yield DEFAULT_KEY, shard
 
     def _expected_key_count(self, scope: CollectionScope) -> int:

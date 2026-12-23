@@ -283,7 +283,11 @@ def _build_seq_mean_token_sum_norm(
 def policy_loss(**kwargs) -> tuple[torch.Tensor, dict]:
     """
     Unified actor loss entry.
+
+    ``defer_metrics`` keeps embodied metric values as tensors so workers can
+    aggregate them before one host transfer.
     """
+    defer_metrics = bool(kwargs.pop("defer_metrics", False))
     loss_type = kwargs["loss_type"]
     loss_fn = get_policy_loss(loss_type)
 
@@ -293,7 +297,7 @@ def policy_loss(**kwargs) -> tuple[torch.Tensor, dict]:
 
     loss, metrics_data = loss_fn(**kwargs)
 
-    if task_type == "embodied":
+    if task_type == "embodied" and not defer_metrics:
         metrics_data = postprocess_loss_metric(metrics_data)
     return loss, metrics_data
 

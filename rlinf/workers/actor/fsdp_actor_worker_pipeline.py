@@ -15,8 +15,8 @@
 
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from typing import Any
 
-import numpy as np
 import torch
 from omegaconf import DictConfig
 
@@ -101,7 +101,7 @@ class PipelineEmbodiedFSDPActor(EmbodiedFSDPActor):
 
         self.model.train()
 
-        metrics: dict[str, list[float]] = {}
+        metrics: dict[str, list[Any]] = {}
         global_batches: dict[int, deque[GlobalBatchState]] = defaultdict(deque)
         current_global_batch: list[dict[str, torch.Tensor]] = []
         pending_global_batch: deque[dict[str, torch.Tensor]] = deque()
@@ -177,7 +177,8 @@ class PipelineEmbodiedFSDPActor(EmbodiedFSDPActor):
             received_rollout_micro_batches,
             rollout_metric_batch,
         )
-        mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
+        self.torch_platform.empty_cache()
+        mean_metric_dict = self._mean_training_metrics(metrics)
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )

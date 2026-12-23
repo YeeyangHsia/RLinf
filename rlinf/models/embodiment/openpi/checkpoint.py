@@ -241,15 +241,58 @@ def _load_safetensors_state_dict(safetensors_path: pathlib.Path) -> dict:
     return state_dict
 
 
-def load_base_safetensors(model, safetensors_path) -> None:
+def _stage_bf16_backbone(model, state_dict, init_check):
+    """Allocate only the verified empty backbone in its first post-load dtype."""
+    import torch
+
+    # The original path always converts llm and img to BF16 before restoring
+    # selected FP32 parameters. Action and value heads stay on their old path.
+    targets = {
+        k: t for k, t in model.named_parameters() if k.startswith(("llm.", "img."))
+    }
+    if (
+        init_check is None
+        or init_check.loaded
+        or set(state_dict) != init_check.names
+        or len(state_dict) != 667
+        or len(targets) != 659
+        or not targets.keys() <= state_dict.keys()
+        or any(
+            t.device.type != "cpu"
+            or t.dtype != torch.float32
+            or not t.is_contiguous()
+            or state_dict[k].device.type != "cpu"
+            or state_dict[k].dtype not in (torch.bfloat16, torch.float32)
+            or t.shape != state_dict[k].shape
+            for k, t in targets.items()
+        )
+        or sum(state_dict[k].dtype == torch.bfloat16 for k in targets) != 545
+    ):
+        raise RuntimeError("Unverified backbone for direct BF16 load")
+    with torch.no_grad():
+        for t in targets.values():
+            t.data = torch.empty_like(t, dtype=torch.bfloat16)
+    logger.info(
+        "Pi0 direct load tensors=%d bf16=545 fp32=114 heads_unchanged=True",
+        len(targets),
+    )
+
+
+def load_base_safetensors(
+    model, safetensors_path, *, init_check=None, direct_bf16=False
+) -> None:
     """Load single-file or indexed shards in new or legacy OpenPI layouts."""
     safetensors_path = pathlib.Path(safetensors_path)
     state_dict = _convert_official_openpi_keys(
         _load_safetensors_state_dict(safetensors_path),
         safetensors_path,
     )
+    if direct_bf16:
+        _stage_bf16_backbone(model, state_dict, init_check)
     incompatible = model.load_state_dict(state_dict, strict=False)
     unexpected = list(incompatible.unexpected_keys)
+    if init_check is not None:
+        init_check.check_loaded(model, incompatible.missing_keys, unexpected)
     if not hasattr(model, "value_head"):
         unused_value_keys = [key for key in unexpected if key.startswith("value_head.")]
         if unused_value_keys:

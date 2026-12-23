@@ -8265,3 +8265,645 @@ def test_collect_launcher_sigint(tmp_path):
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
             proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_embodied_overlap_actor_init_order(parallel):
+    from types import SimpleNamespace
+
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    trace = []
+
+    def worker(name):
+        def start():
+            trace.append(name)
+            return SimpleNamespace(wait=lambda: trace.append("wait_" + name))
+
+        return SimpleNamespace(init_worker=start)
+
+    ctx = SimpleNamespace(
+        actor=worker("actor"),
+        env=worker("env"),
+        rollout=worker("rollout"),
+        reward=None,
+        cfg=SimpleNamespace(
+            runner={"overlap_actor_init": parallel},
+            actor={"enable_offload": False},
+            rollout={"enable_offload": False},
+        ),
+        logger=SimpleNamespace(info=lambda *args: None),
+    )
+    EmbodiedRunner.init_workers(ctx)
+    expected = ["rollout", "env", "wait_rollout", "wait_env", "wait_actor"]
+    expected.insert(2 if parallel else 4, "actor")
+    assert trace == expected
+    trace.clear()
+    ctx.cfg.runner["overlap_actor_init"] = True
+    ctx.cfg.actor["enable_offload"] = True
+    with pytest.raises(ValueError, match="resident models"):
+        EmbodiedRunner.init_workers(ctx)
+    assert trace == []
+
+
+@pytest.mark.parametrize("parallel", [True, False])
+def test_component_launch_order_and_barrier(parallel):
+    from threading import Barrier
+
+    from rlinf.runners.embodied_runner import launch_components
+
+    barrier = Barrier(3, timeout=10)
+    calls = []
+
+    def start(index):
+        if parallel:
+            barrier.wait()
+        calls.append(index)
+        return index
+
+    results = launch_components(
+        parallel, lambda: start(0), lambda: start(1), lambda: start(2)
+    )
+    assert results == (0, 1, 2)
+    assert (sorted(calls) if parallel else calls) == [0, 1, 2]
+
+
+def test_component_launch_reports_errors():
+    from rlinf.runners.embodied_runner import launch_components
+
+    def fail():
+        raise RuntimeError("worker failed")
+
+    with pytest.raises(RuntimeError, match="worker failed"):
+        launch_components(True, lambda: None, fail)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "match",
+        "last",
+        "override",
+        "other_rank",
+        "other_step",
+        "unrelated",
+        "external",
+        "offset",
+        "different_size",
+        "other_fields",
+        "disabled",
+        "joint",
+        "different_value",
+        "rng_mismatch",
+    ],
+)
+def test_rollout_reuse_openpi_value_guard(case, monkeypatch):
+    w = object.__new__(MultiStepRolloutWorker)
+    w.enable_dagger = w.enable_prefix = w.enable_rlt = w.value_only_bootstrap = False
+    w.prefix_runtime = w.rlt_feature_model = None
+    cfg = SimpleNamespace(
+        add_value_head=True,
+        value_after_vlm=True,
+        noise_method="flow_sde",
+        rl_mode="default",
+        is_nft=False,
+        joint_logprob=case == "joint",
+    )
+    w.hf_model = SimpleNamespace(
+        training=False, device=SimpleNamespace(type="npu"), rl_cfg=cfg, num_steps=5
+    )
+    w._reuse_checked = (1, 0)
+    w._reuse_failed = case == "disabled"
+    w.log_info = Mock()
+    now = TrajectorySource(
+        TrajectoryKey(1, 0, 0, 0, 4), 32, offset=int(case == "offset")
+    )
+    prev = TrajectorySource(
+        TrajectoryKey(
+            int(case != "other_step"),
+            0,
+            int(case == "other_rank"),
+            0,
+            2 if case == "unrelated" else 3,
+        ),
+        32,
+    )
+    obs = {"states": torch.ones(32, 8)}
+    part = EnvPart(
+        sources=[prev],
+        transition=EnvTransition(),
+        next_obs=obs if case == "override" else None,
+        requires_inference=True,
+    )
+    req = PolicyInput(
+        obs=obs,
+        sources=[now],
+        env_parts=[part],
+        request_sizes=[32],
+        is_last=case == "last",
+        external_actions=torch.zeros(32, 10, 7) if case == "external" else None,
+    )
+    value = torch.ones(16 if case == "different_size" else 32, 1)
+    fields = {"rng": None} if case == "other_fields" else {}
+    w._consume_openpi_draws = Mock()
+    if case in ("different_value", "rng_mismatch"):
+        w._reuse_checked = None
+        gen = torch.Generator()
+        monkeypatch.setattr(torch, "Generator", lambda device: gen)
+        monkeypatch.setattr(
+            torch,
+            "npu",
+            SimpleNamespace(get_rng_state=lambda device: torch.get_rng_state()),
+            raising=False,
+        )
+        ref = value.clone()
+        if case == "different_value":
+            ref[0, 0] += 1
+        else:
+            w._consume_openpi_draws.side_effect = (
+                lambda model, n, rng, stream: rng.randint(1, 5)
+            )
+        w._predict_bootstrap = Mock(return_value={"prev_values": ref})
+        result = w._reuse_current_bootstrap(req, value, obs, fields)
+        assert result["prev_values"] is ref and w._reuse_failed
+        assert w._reuse_current_bootstrap(req, value, obs, fields) is None
+        return
+    result = w._reuse_current_bootstrap(req, value, obs, fields)
+    if case == "match":
+        w._consume_openpi_draws.assert_called_once_with(w.hf_model, 32)
+        assert torch.equal(result["prev_values"], value)
+        assert result["prev_values"].data_ptr() != value.data_ptr()
+    else:
+        w._consume_openpi_draws.assert_not_called()
+        assert result is None
+
+
+def _paired_runner():
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    runner = object.__new__(EmbodiedRunner)
+    runner.cfg = OmegaConf.create(
+        {
+            "runner": {
+                "ckpt_path": None,
+                "resume_dir": None,
+                "val_check_interval": -1,
+                "save_interval": -1,
+            },
+            "actor": {
+                "enable_offload": False,
+                "micro_batch_size": 32,
+                "global_batch_size": 128,
+                "model": {
+                    "openpi": {
+                        "paired_rollout": True,
+                        "action_chunk": 10,
+                        "config_name": "pi05_libero",
+                        "train_expert_only": True,
+                        "vision_cache_id": "/private",
+                    }
+                },
+            },
+            "rollout": {
+                "enable_offload": False,
+                "pipeline_stage_num": 1,
+                "recompute_logprobs": False,
+            },
+            "env": {
+                "train": {
+                    "rollout_epoch": 1,
+                    "task_suite_name": "libero_10",
+                    "total_num_envs": 128,
+                    "max_steps_per_rollout_epoch": 160,
+                }
+            },
+            "algorithm": {"update_epoch": 1},
+        }
+    )
+    runner.global_step = 0
+    runner.max_steps = 4
+    runner.weight_sync_interval = 2
+    runner.overlap_env_bootstrap = True
+    runner._profile_steps = runner.critic = runner.reward = None
+    runner._profile_all_steps = False
+    return runner
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("global_step", 1),
+        ("max_steps", 3),
+        ("weight_sync_interval", 1),
+        ("overlap_env_bootstrap", False),
+        ("_profile_steps", [1]),
+        ("reward", 1),
+        ("critic", 1),
+        ("cfg.runner.val_check_interval", 1),
+        ("cfg.runner.save_interval", 2),
+        ("cfg.runner.use_training_pipeline", True),
+        ("cfg.rollout.pipeline_stage_num", 2),
+        ("cfg.algorithm.update_epoch", 2),
+        ("cfg.actor.enable_offload", True),
+        ("cfg.actor.micro_batch_size", 16),
+        ("cfg.actor.model.openpi.vision_cache_id", None),
+    ],
+)
+def test_paired_rollout_invalid_schedule(key, value):
+    r = _paired_runner()
+    if key.startswith("cfg."):
+        OmegaConf.update(r.cfg, key[4:], value)
+    else:
+        setattr(r, key, value)
+    with pytest.raises(ValueError, match="two-step"):
+        r.run()
+
+
+def test_paired_rollout_preserves_serial_order_and_timing():
+    from contextlib import nullcontext
+
+    def run(paired):
+        r = _paired_runner()
+        r.cfg.actor.model.openpi.paired_rollout = paired
+        r.env_channel, r.rollout_channel, r.actor_channel, r.reward_channel = (
+            1,
+            2,
+            3,
+            None,
+        )
+        r.timer = lambda *a, **kw: nullcontext()
+        r.logger = Mock()
+        r._finish_run = Mock()
+        r._maybe_eval_and_checkpoint = lambda step: {}
+        steps = {}
+        events = []
+        outputs = []
+        versions = []
+        pending = []
+
+        def set_step(role, step):
+            assert step == steps.get(role, -1) + 1
+            steps[role] = step
+            return Mock()
+
+        def sync():
+            assert steps["actor"] == steps["env"] == steps["rollout"]
+            assert len(outputs) == steps["actor"]
+            versions.append(steps["actor"])
+
+        def start(role):
+            step = steps[role]
+
+            def drain(return_per_rank):
+                assert return_per_rank and steps[role] == step
+                events.append(("drain_" + role, step))
+                return ({"duration": step}, [role])
+
+            if role == "rollout":
+                assert step == steps["env"]
+                pending.append((step, versions[-1]))
+            events.append((role, step))
+            return SimpleNamespace(wait=lambda: step, consume_durations=drain)
+
+        def recv(**kw):
+            step = steps["actor"]
+            assert len(outputs) == step
+            assert pending.pop(0) == (step, step - step % 2)
+            return Mock()
+
+        def train():
+            step = steps["actor"]
+            events.append(("train", step))
+
+            def finish():
+                assert steps["actor"] == step
+                events.append(("trained", step))
+                outputs.append(step)
+                return [step]
+
+            return SimpleNamespace(wait=finish)
+
+        def log(**kw):
+            step = kw["step"]
+            assert kw["actor_training_metrics"] == [step]
+            if paired:
+                assert kw["collected_durations"] == (
+                    ({"duration": step}, ["env"]),
+                    ({"duration": step}, ["rollout"]),
+                )
+
+        def prefetch(**kw):
+            events.append(("prefetch", steps["env"] + 1))
+            return Mock()
+
+        r._log_step_metrics = log
+        r.update_rollout_weights = sync
+        r.actor = SimpleNamespace(
+            set_global_step=lambda s: set_step("actor", s),
+            recv_rollout_trajectories=recv,
+            compute_advantages_and_returns=Mock(),
+            run_training=train,
+        )
+        r.env = SimpleNamespace(
+            set_global_step=lambda s: set_step("env", s),
+            interact=lambda **kw: start("env"),
+            prefetch_train_bootstrap=prefetch,
+        )
+        r.rollout = SimpleNamespace(
+            set_global_step=lambda s: set_step("rollout", s),
+            generate=lambda **kw: start("rollout"),
+        )
+        r.run()
+        r._finish_run.assert_called_once()
+        assert not pending and r.global_step == 4 and outputs == list(range(4))
+        assert versions == [0, 2]
+        for step in range(3):
+            assert events.index(("prefetch", step + 1)) < events.index(
+                ("rollout", step + 1)
+            )
+            assert (
+                events.index(("trained", step)) > events.index(("rollout", step + 1))
+            ) == (paired and step % 2 == 0)
+        return [e for e in events if e[0] in ("train", "prefetch")], outputs, versions
+
+    assert run(False) == run(True)
+
+
+def test_paired_rollout_no_early_release(tmp_path):
+    from rlinf.models.embodiment.openpi.vision_ipc import RolloutPrefixCache
+
+    c = object.__new__(RolloutPrefixCache)
+    c.regions = {}
+    c.paired = True
+    c.resident = c.exports = 0
+    c.capacity = 2 << 30
+    size = 1 << 26
+    for step in range(4):
+        for chunk in range(16):
+            if step == 2 and chunk == 0:
+                with pytest.raises(RuntimeError, match="Unacknowledged"):
+                    c._prepare_slot(step, chunk, size)
+                assert len(c.regions) == 32
+                for p in c.regions:
+                    p.with_suffix(".done").touch()
+            with pytest.raises(RuntimeError, match="Out-of-order"):
+                c._prepare_slot(step, chunk + 1, size)
+            c._prepare_slot(step, chunk, size)
+            assert len(c.regions) == 16 * (step % 2) + chunk
+            p = tmp_path / f"step{step}-chunk{chunk}"
+            p.touch()
+            c.regions[p] = SimpleNamespace(size=size, close=Mock())
+            if not step % 2:
+                p.with_suffix(".done").touch()
+            c.resident += size
+            c.exports += 32
+    assert len(c.regions) == 32 and c.resident == 2 << 30
+    with pytest.raises(RuntimeError, match="Out-of-order"):
+        c._prepare_slot(4, 0, size // 2)
+
+
+def test_openpi_direct_load_validated_empty_only():
+    from rlinf.models.embodiment.openpi.checkpoint import _stage_bf16_backbone
+
+    m = torch.nn.Module()
+    m.llm = torch.nn.ParameterList(
+        [torch.nn.Parameter(torch.empty(3)) for _ in range(659)]
+    )
+    m.head = torch.nn.ParameterList(
+        [torch.nn.Parameter(torch.arange(2).float()) for _ in range(8)]
+    )
+    w = {
+        k: torch.randn_like(t).to(torch.bfloat16 if i < 545 else torch.float32)
+        for i, (k, t) in enumerate(m.state_dict().items())
+    }
+    check = SimpleNamespace(loaded=False, names=set(w))
+    original = [p.detach().clone() for p in m.head]
+    ids = list(map(id, m.parameters()))
+    _stage_bf16_backbone(m, w, check)
+    assert all(t.dtype == torch.bfloat16 for t in m.llm)
+    assert ids == list(map(id, m.parameters()))
+    assert all(torch.equal(t, r) for t, r in zip(m.head, original, strict=True))
+    m.load_state_dict(w)
+    for k, t in m.state_dict().items():
+        assert (
+            torch.equal(t, w[k].float().to(t.dtype)) and t.data_ptr() != w[k].data_ptr()
+        )
+
+
+@pytest.mark.parametrize(
+    "cause", ["absent", "loaded", "missing", "source", "shape", "dtype"]
+)
+def test_openpi_direct_load_refuses_before_any_change(cause):
+    from rlinf.models.embodiment.openpi.checkpoint import _stage_bf16_backbone
+
+    m = torch.nn.Module()
+    m.llm = torch.nn.ParameterList(
+        [torch.nn.Parameter(torch.ones(1)) for _ in range(659)]
+    )
+    m.head = torch.nn.ParameterList(
+        [torch.nn.Parameter(torch.ones(1)) for _ in range(8)]
+    )
+    w = {
+        k: v.bfloat16() if i < 545 else v.clone()
+        for i, (k, v) in enumerate(m.state_dict().items())
+    }
+    check = SimpleNamespace(loaded=cause == "loaded", names=set(w))
+    if cause == "absent":
+        check = None
+    if cause == "missing":
+        del w["llm.12"]
+    if cause == "source":
+        w["llm.10"] = torch.ones(1).half()
+    if cause == "shape":
+        w["llm.2"] = torch.ones(3).bfloat16()
+    if cause == "dtype":
+        m.llm[-1].data = m.llm[-1].data.bfloat16()
+    before = [(id(p), p.dtype, p.data_ptr()) for p in m.parameters()]
+    with pytest.raises(RuntimeError, match="Unverified"):
+        _stage_bf16_backbone(m, w, check)
+    assert [(id(p), p.dtype, p.data_ptr()) for p in m.parameters()] == before
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_openpi_prefill_preserves_lanes_and_rng(rank):
+    from rlinf.models.embodiment.openpi.lane_prefill import make_plan
+
+    initial = torch.get_rng_state()
+    order, source, dest = make_plan(42, rank)
+    assert torch.equal(initial, torch.get_rng_state())
+    assert order.shape == source.shape == dest.shape == (16, 32)
+    assert torch.equal(order.flatten()[dest], source)
+    assert torch.equal(source.flatten().sort().values, torch.arange(512))
+    assert torch.equal(dest % 32, torch.arange(32).expand(16, -1))
+    assert torch.all(source[1:] > source[:-1])
+    assert torch.equal(
+        order.flatten(),
+        torch.randperm(512, generator=torch.Generator().manual_seed(42 + rank)),
+    )
+
+
+@pytest.mark.parametrize("seed,rank", [(43, 0), (42, -1), (42, 4)])
+def test_openpi_prefill_bad_rank(seed, rank):
+    from rlinf.models.embodiment.openpi.lane_prefill import make_plan
+
+    with pytest.raises(ValueError, match="rank or seed"):
+        make_plan(seed, rank)
+
+
+@pytest.mark.parametrize("error", ["step", "order", "text", "mask", "exhausted"])
+def test_openpi_prefill_rejects_drift(error):
+    from rlinf.models.embodiment.openpi.lane_prefill import LanePrefill, make_plan
+
+    lane = LanePrefill(None)
+    lane.step = 0
+    lane.order = make_plan(42, 1)[0]
+    ids = lane.order[0].tolist()
+    obs = SimpleNamespace(
+        tokenized_prompt=torch.ones((32, 20), dtype=torch.int64),
+        tokenized_prompt_mask=torch.ones((32, 20), dtype=torch.bool),
+    )
+    lane.data = [
+        torch.ones(32),
+        torch.ones(32),
+        obs.tokenized_prompt.clone(),
+        obs.tokenized_prompt_mask.clone(),
+    ]
+    a, b = lane.tokens(obs, 0, ids)
+    assert a.numel() == b.numel() == 32
+    if error == "order":
+        ids.reverse()
+    if error == "text":
+        obs.tokenized_prompt[16, 7] = 3
+    if error == "mask":
+        obs.tokenized_prompt_mask[10, 7] = False
+    if error == "exhausted":
+        lane.used = 512
+    with pytest.raises(RuntimeError):
+        lane.tokens(obs, int(error == "step"), ids)
+
+
+@pytest.mark.parametrize("width", [0, 19, 22])
+def test_openpi_prefill_rejects_bad_prompt(width):
+    from rlinf.models.embodiment.openpi.lane_prefill import prompt_record
+
+    with pytest.raises(RuntimeError, match="Incompatible"):
+        prompt_record(
+            SimpleNamespace(
+                tokenized_prompt=torch.ones(32, width, dtype=torch.int64),
+                tokenized_prompt_mask=torch.ones(32, width, dtype=torch.bool),
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "enabled",
+        "disabled",
+        "worker_error",
+        "channel_error",
+        "offload",
+        "reward",
+        "resume",
+        "serial",
+    ],
+)
+def test_channel_init_overlap(monkeypatch, kind):
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    from rlinf.runners import embodied_runner as mod
+
+    trace = []
+    messages = []
+
+    def create(name, **kwargs):
+        trace.append("channel_" + name)
+        if kind == "channel_error" and name == "Actor":
+            raise RuntimeError("channel error")
+        if name == "Actor":
+            assert kwargs["producers"] == [rollout] and kwargs["consumers"] == [actor]
+        return name
+
+    def worker(name):
+        def done():
+            trace.append("wait_" + name)
+            if name == "actor" and kind == "worker_error":
+                raise RuntimeError("worker error")
+
+        def submit():
+            trace.append(name)
+            return SimpleNamespace(wait=done)
+
+        return SimpleNamespace(init_worker=submit)
+
+    env, rollout, actor = worker("env"), worker("rollout"), worker("actor")
+    cfg = OmegaConf.create(
+        {
+            "actor": {"enable_offload": kind == "offload"},
+            "rollout": {"enable_offload": False},
+            "runner": {
+                "weight_sync_interval": 2,
+                "overlap_actor_init": kind != "serial",
+                "overlap_group_launch": True,
+                "overlap_channel_init": kind != "disabled",
+                "resume_dir": "prior" if kind == "resume" else None,
+            },
+            "cluster": {},
+            "env": {"train": {}},
+        }
+    )
+    monkeypatch.setattr(mod, "Channel", SimpleNamespace(create=create))
+    for name in [
+        "select_trajectory_collector",
+        "select_trajectory_dispatcher",
+        "MetricLogger",
+    ]:
+        monkeypatch.setattr(mod, name, lambda cfg: None)
+    monkeypatch.setattr(mod.EmbodiedRunner, "set_max_steps", lambda self: None)
+    monkeypatch.setattr(
+        mod,
+        "get_logger",
+        lambda: SimpleNamespace(info=lambda *args: messages.append(args)),
+    )
+
+    def build():
+        return mod.EmbodiedRunner(
+            cfg, actor, rollout, env, reward=object() if kind == "reward" else None
+        )
+
+    if kind in ("offload", "reward", "resume", "serial"):
+        with pytest.raises(ValueError, match="parallel resident"):
+            build()
+        assert trace == []
+        return
+    if kind == "channel_error":
+        with pytest.raises(RuntimeError, match="channel error"):
+            build()
+        assert not messages
+        return
+    runner = build()
+    try:
+        if kind == "worker_error":
+            with pytest.raises(RuntimeError, match="worker error"):
+                runner.init_workers()
+            assert not messages
+            return
+        runner.init_workers()
+        starts = ["rollout", "env", "actor"]
+        channels = ["channel_Actor", "channel_Env", "channel_Rollout"]
+        if kind == "enabled":
+            assert trace[:3] == starts and sorted(trace[3:6]) == channels
+            assert len(messages) == 2 and all(
+                x <= y for x, y in zip(messages[0][1:4], messages[0][2:5], strict=True)
+            )
+            with pytest.raises(RuntimeError, match="already consumed"):
+                runner.init_workers()
+        else:
+            assert sorted(trace[:3]) == channels and trace[3:6] == starts
+            assert len(messages) == 1
+        assert trace[6:] == ["wait_" + k for k in starts]
+    finally:
+        runner.log_queue.put(None)
+        runner.log_thread.join(timeout=3)

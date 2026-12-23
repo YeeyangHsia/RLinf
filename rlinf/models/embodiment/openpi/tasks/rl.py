@@ -34,6 +34,7 @@ from rlinf.models.embodiment.openpi.pi0 import Pi0
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.sampling import rl_sampler
 from rlinf.models.embodiment.openpi.transforms.env import repack_env_obs
+from rlinf.utils.logging import get_logger
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,8 +56,26 @@ class Pi0RLConfig:
     is_nft: bool = False
     rl_mode: str = "default"
     config_name: str = ""
+    device_image_normalization: bool = False
+    vision_cache_id: str | None = None
+    paired_rollout: bool = False
+    lane_prefill: bool = False
+    reuse_policy_inputs: bool = False
 
     def __post_init__(self) -> None:
+        if self.reuse_policy_inputs and not (
+            self.config_name == "pi05_libero"
+            and self.lane_prefill
+            and self.paired_rollout
+            and self.vision_cache_id
+            and self.device_image_normalization
+            and self.train_expert_only
+            and self.rl_mode == "default"
+            and not self.is_nft
+        ):
+            raise ValueError(
+                "Policy input reuse requires the validated pi05_libero prefill path"
+            )
         if self.rl_mode not in {"default", "art"}:
             raise ValueError(
                 f"openpi.rl_mode must be 'default' or 'art', got {self.rl_mode!r}"
@@ -68,6 +87,82 @@ class Pi0RLConfig:
                 "OpenPi ART requires is_nft=False, noise_method='flow_ode', "
                 "and noise_level=0.0"
             )
+
+
+class _SuffixReplay:
+    """One static pi0.5 action-expert graph. Random draws and the SDE remain eager."""
+
+    def __init__(self, model, inputs):
+        from rlinf.utils.cuda_graph import (
+            CUDAGraphManager,
+            GraphCaptureSpec,
+            clone_tensor_tree,
+        )
+
+        self.model = model
+        self.manager = CUDAGraphManager(
+            device=inputs["actions"].device, create_graph_pool=False
+        )
+        self.addresses = tuple(p.data_ptr() for p in model.parameters())
+        self.validated_step = None
+        self.shape = inputs["mask"].shape
+        static = self._prepare(**inputs, index=0)
+
+        def forward(data):
+            outputs, _ = model.llm(
+                [None, data["tokens"]],
+                positions=data["positions"],
+                mask=data["mask"],
+                kv_cache=data["kv"],
+                adarms_cond=[None, data["cond"]],
+                prepared_rope=data["rope"],
+            )
+            return {"hidden": outputs[1][:, -model.action_horizon :].float()}
+
+        token = gemma.capture_action_attention.set(True)
+        stream = torch.npu.current_stream()
+        try:
+            self.spec = self.manager.capture(
+                GraphCaptureSpec(
+                    name="pi05_suffix",
+                    func=forward,
+                    inputs=clone_tensor_tree(static),
+                    external_inputs=set(static),
+                    warmup_iters=2,
+                ),
+                use_shared_pool=False,
+            )
+        finally:
+            gemma.capture_action_attention.reset(token)
+            torch.npu.set_stream(stream)
+        get_logger().info("Suffix graph captured batch=%d width=%d", *self.shape)
+
+    def _prepare(self, actions, time, kv, mask, index):
+        # pi0.5 conditions on state via the prefix. Across iterations only
+        # the noisy action tokens and the adaptive time embedding change.
+        if index == 0:
+            tokens, positions, attention, cond = self.model._suffix_inputs(
+                None, actions, time, mask
+            )
+            rope = gemma._rope_sin_cos(
+                positions,
+                head_dim=self.model.llm.configs[0].head_dim,
+                device=positions.device,
+            )
+            return {
+                "tokens": tokens,
+                "cond": cond,
+                "mask": attention,
+                "kv": kv,
+                "positions": positions,
+                "rope": rope,
+            }
+        tokens, _, _, cond = self.model.embed_suffix(None, actions, time)
+        return {"tokens": tokens, "cond": cond}
+
+    def run(self, actions, time, kv, mask, index):
+        inputs = self._prepare(actions, time, kv, mask, index)
+        return self.manager.replay("pi05_suffix", inputs)["hidden"].clone()
 
 
 class Pi0RL(EnvIO, Pi0):
@@ -83,18 +178,55 @@ class Pi0RL(EnvIO, Pi0):
         rl_cfg: Pi0RLConfig,
         config_name: str = "",
         state_indices: Sequence[int] | None = None,
+        _calibration: Any = None,
     ):
-        super().__init__(
-            config,
-            num_steps=num_steps,
-            action_env_dim=action_env_dim,
-            action_chunk=action_chunk,
-            config_name=config_name or rl_cfg.config_name,
-            state_indices=state_indices,
-        )
+        kwargs = {
+            "num_steps": num_steps,
+            "action_env_dim": action_env_dim,
+            "action_chunk": action_chunk,
+            "config_name": config_name or rl_cfg.config_name,
+            "state_indices": state_indices,
+        }
+        if _calibration is None:
+            super().__init__(config, **kwargs)
+        else:
+            _calibration.build(self, super().__init__, config, **kwargs)
         self.model_action_dim = self.action_dim
         self.rl_cfg = rl_cfg
+        self.vision_exchange = None
+        if rl_cfg.vision_cache_id:
+            from rlinf.models.embodiment.openpi.vision_ipc import (
+                RolloutPrefixCache,
+                VisionExchange,
+            )
+
+            if not (
+                config.pi05
+                and rl_cfg.train_expert_only
+                and not config.short_memory
+                and not config.pytorch_numerics
+                and rl_cfg.rl_mode == "default"
+                and not rl_cfg.is_nft
+                and rl_cfg.device_image_normalization
+            ):
+                raise ValueError("Vision reuse requires a frozen pi0.5 image tower")
+            transport = RolloutPrefixCache(
+                rl_cfg.vision_cache_id,
+                1,
+                1,
+                2048,
+                torch.bfloat16,
+                capacity=(2 if rl_cfg.paired_rollout else 1) << 30,
+                paired=rl_cfg.paired_rollout,
+            )
+            self.vision_exchange = VisionExchange(transport)
+            if rl_cfg.lane_prefill:
+                from rlinf.models.embodiment.openpi.lane_prefill import LanePrefill
+
+                self.vision_exchange.prefill = LanePrefill(self.vision_exchange)
         self.global_step = 0
+        self._suffix_graphs = {}
+        self._suffix_disabled = False
         paligemma_width = gemma.get_config(config.paligemma_variant).width
         action_expert_width = gemma.get_config(config.action_expert_variant).width
 
@@ -159,6 +291,66 @@ class Pi0RL(EnvIO, Pi0):
 
     def set_global_step(self, global_step: int) -> None:
         self.global_step = int(global_step)
+        self._invalidate_suffix_graphs()
+
+    def _invalidate_suffix_graphs(self):
+        """Recheck values after any step or sync. Rebuild if tensor storage moved."""
+        if not self._suffix_graphs:
+            return
+        current = tuple(p.data_ptr() for p in self.parameters())
+        for width, graph in list(self._suffix_graphs.items()):
+            if current != graph.addresses:
+                graph.manager.destroy()
+                del self._suffix_graphs[width]
+                get_logger().info("Suffix storage replaced width=%d", width)
+            else:
+                graph.validated_step = None
+
+    @staticmethod
+    def _same_suffix(a, b):
+        if a.shape != b.shape or a.dtype != torch.float32 or b.dtype != a.dtype:
+            return False
+        left = a.detach().cpu().contiguous()
+        right = b.detach().cpu().contiguous()
+        return bool(torch.isfinite(left).all()) and torch.equal(
+            left.view(torch.int32), right.view(torch.int32)
+        )
+
+    def _graph_suffix(self, metadata, observation, actions, time, kv, mask, index):
+        """Replay only the action expert, keeping all sampling and noise draws eager."""
+        step, chunk, version = metadata
+        width = mask.shape[1]
+        tag = f"step={step} chunk={chunk} version={version} width={width}"
+        graph = self._suffix_graphs.get(width)
+        reference = None
+        try:
+            if graph is None:
+                graph = _SuffixReplay(
+                    self, {"actions": actions, "time": time, "kv": kv, "mask": mask}
+                )
+                self._suffix_graphs[width] = graph
+            result = graph.run(actions, time, kv, mask, index)
+            check = graph.validated_step != (step, version)
+            if check:
+                reference = self.run_suffix(observation, actions, time, kv, mask)
+                if not self._same_suffix(reference, result):
+                    raise ValueError("non-finite or unequal hidden states")
+            if index == self.num_steps - 1:
+                graph.validated_step = (step, version)
+                get_logger().info(
+                    "Suffix verified replay %s checked=%s iterations=%d rows=%d",
+                    tag,
+                    check,
+                    self.num_steps,
+                    mask.shape[0],
+                )
+            return result
+        except Exception:
+            self._suffix_disabled = True
+            get_logger().exception("Suffix graph rejected %s iteration=%d", tag, index)
+            if reference is not None:
+                return reference
+            return self.run_suffix(observation, actions, time, kv, mask)
 
     def _build_prefix_cache_for_actor(self, observation: Observation):
         """Prefix KV for actor recompute.
@@ -175,6 +367,64 @@ class Pi0RL(EnvIO, Pi0):
                 return self.build_prefix_cache(observation)
         return self.build_prefix_cache(observation)
 
+    def _rl_observation(self, processed, role):
+        """Move byte images first, checking each process against the CPU path."""
+        verified = getattr(self, "_byte_rgb_verified", None)
+        images = processed["image"]
+        if (
+            verified is False
+            or not images
+            or not all(
+                isinstance(x, torch.Tensor)
+                and x.device.type == "cpu"
+                and x.dtype == torch.uint8
+                for x in images.values()
+            )
+        ):
+            return self._observation_dict_to_device(processed)
+        moved = {key: x.to(self.device) for key, x in images.items()}
+        candidate = self._observation_dict_to_device({**processed, "image": moved})
+        if verified is None:
+            # Observation.from_dict normalizes in place in the image mapping.
+            # Use separate dicts even when the two paths share host tensors.
+            reference = self._observation_dict_to_device(
+                {**processed, "image": images.copy()}
+            )
+            values = torch.arange(256).to(torch.uint8)
+
+            def normalize(x):
+                return Observation.from_dict(
+                    {"image": {"rgb": x}, "image_mask": {}, "state": processed["state"]}
+                ).images["rgb"]
+
+            def same_bits(x, y):
+                return (
+                    x.dtype == y.dtype == torch.float32
+                    and x.shape == y.shape
+                    and np.array_equal(
+                        x.detach().cpu().numpy().view(np.uint32),
+                        y.detach().cpu().numpy().view(np.uint32),
+                    )
+                )
+
+            domain = same_bits(normalize(values), normalize(values.to(self.device)))
+            batch = all(
+                same_bits(candidate.images[k], reference.images[k]) for k in images
+            )
+            self._byte_rgb_verified = domain and batch
+            get_logger().info(
+                "Byte RGB verification role=%s domain256=%s first_batch=%s cameras=%d rows=%d elements=%d",
+                role,
+                domain,
+                batch,
+                len(images),
+                next(iter(images.values())).shape[0],
+                sum(x.numel() for x in images.values()),
+            )
+            if not self._byte_rgb_verified:
+                return reference
+        return candidate
+
     @torch.no_grad()
     def predict_action_batch(
         self,
@@ -189,6 +439,7 @@ class Pi0RL(EnvIO, Pi0):
         **kwargs,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Sample action chunks; ``art_anchor_noise`` adds ``art_anchor`` in ART train mode."""
+        suffix_request = kwargs.pop("suffix_request", None)
         del kwargs
         io_spec = self._env_io(env_name)
         repack_name = self.config_name if io_spec is None else io_spec.config_name
@@ -197,9 +448,15 @@ class Pi0RL(EnvIO, Pi0):
             env_obs,
             select_state=self._select_configured_state,
         )
-        observation = self._observation_dict_to_device(
-            self.input_transform(repacked, transpose=False, env_name=env_name)
-        )
+        processed = self.input_transform(repacked, transpose=False, env_name=env_name)
+        if (
+            mode == "train"
+            and self.rl_cfg.device_image_normalization
+            and self.device.type == "npu"
+        ):
+            observation = self._rl_observation(processed, "rollout")
+        else:
+            observation = self._observation_dict_to_device(processed)
         if mode == "eval":
             return self._predict_eval(
                 observation, noise=noise, rng=rng, env_name=env_name
@@ -211,8 +468,17 @@ class Pi0RL(EnvIO, Pi0):
             compute_values=compute_values,
             art_anchor_noise=art_anchor_noise,
             env_name=env_name,
+            suffix_request=suffix_request,
         )
         # Match OpenPI: stash raw env obs so the actor can re-transform.
+        if self.rl_cfg.reuse_policy_inputs and suffix_request is not None:
+            if self.device.type != "npu" or "publish_vision" not in result:
+                raise RuntimeError(
+                    "Policy input reuse requires a published vision batch"
+                )
+            result["forward_inputs"]["policy_state"] = (
+                observation.state.detach().clone()
+            )
         result["forward_inputs"].update(_clone_replay_obs(repacked))
         return actions, result
 
@@ -225,6 +491,7 @@ class Pi0RL(EnvIO, Pi0):
         compute_values: bool,
         art_anchor_noise: torch.Tensor | None = None,
         env_name: str | None = None,
+        suffix_request: tuple[int, int, int] | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         rl_cfg = self.rl_cfg
         device = self.device
@@ -244,7 +511,19 @@ class Pi0RL(EnvIO, Pi0):
                 generator=rng,
             )
 
-        prefix_out, prefix_mask, kv_cache = self.build_prefix_cache(observation)
+        exchange = getattr(self, "vision_exchange", None)
+        export = exchange is not None and suffix_request is not None
+        vision = (
+            {}
+            if export and not self.training and exchange.eligible(self, observation)
+            else None
+        )
+        if vision is None:
+            prefix_out, prefix_mask, kv_cache = self.build_prefix_cache(observation)
+        else:
+            prefix_out, prefix_mask, kv_cache = self.build_prefix_cache(
+                observation, vision=vision
+            )
         vlm_value = None
         if rl_cfg.add_value_head and rl_cfg.value_after_vlm:
             vlm_value = rl_sampler.value_from_prefix(
@@ -258,7 +537,9 @@ class Pi0RL(EnvIO, Pi0):
                 "art_anchor_noise requires openpi.rl_mode='art', "
                 f"got {rl_cfg.rl_mode!r}."
             )
-        if rl_cfg.joint_logprob or collect_nft or collect_art:
+        noise_every_step = rl_cfg.joint_logprob or collect_nft or collect_art
+        chosen = None
+        if noise_every_step:
             chosen_per_step = torch.arange(num_steps, device=device)
             denoise_inds = chosen_per_step[None].expand(B, -1).contiguous()
         else:
@@ -269,7 +550,9 @@ class Pi0RL(EnvIO, Pi0):
             )
 
         nft_state = self._init_nft_state(collect_nft, noise, num_steps, device)
-        timesteps = rl_sampler.get_timesteps(num_steps, device)
+        timesteps_cpu = rl_sampler.get_timesteps(num_steps, "cpu")
+        timestep_values = timesteps_cpu.tolist()
+        timesteps = timesteps_cpu.to(device)
         idx_step = torch.empty(B, device=device, dtype=torch.long)
         chains = [noise]
         log_probs: list[torch.Tensor] = []
@@ -283,17 +566,43 @@ class Pi0RL(EnvIO, Pi0):
                 )
             )
 
+        use_suffix_graph = (
+            suffix_request is not None
+            and not self.training
+            and not torch.is_grad_enabled()
+            and device.type == "npu"
+            and self._config.pi05
+            and rl_cfg.rl_mode == "default"
+            and not rl_cfg.is_nft
+            and not rl_cfg.joint_logprob
+            and rl_cfg.noise_method == "flow_sde"
+            and num_steps == 5
+            and B == 32
+            and self.action_horizon == 10
+            and self.model_action_dim == 32
+            and prefix_mask.shape[1] in (532, 533)
+        )
         for idx in range(num_steps):
             method = (
-                rl_cfg.noise_method
-                if idx == int(denoise_inds[0, idx].item())
-                else "flow_ode"
+                rl_cfg.noise_method if noise_every_step or idx == chosen else "flow_ode"
             )
-            t_val = float(timesteps[idx].item())
-            t_tensor = torch.full((B,), t_val, device=device, dtype=torch.float32)
-            suffix_act = self.run_suffix(
-                observation, x_t, t_tensor, kv_cache, prefix_mask
+            t_tensor = torch.full(
+                (B,), timestep_values[idx], device=device, dtype=torch.float32
             )
+            if use_suffix_graph and not self._suffix_disabled:
+                suffix_act = self._graph_suffix(
+                    suffix_request,
+                    observation,
+                    x_t,
+                    t_tensor,
+                    kv_cache,
+                    prefix_mask,
+                    idx,
+                )
+            else:
+                suffix_act = self.run_suffix(
+                    observation, x_t, t_tensor, kv_cache, prefix_mask
+                )
             v_t = self.velocity_from_suffix(suffix_act).to(torch.float32)
             noise_std = None
             if method == "flow_noise":
@@ -307,6 +616,7 @@ class Pi0RL(EnvIO, Pi0):
                 noise_level=rl_cfg.noise_level,
                 num_steps=num_steps,
                 noise_std=noise_std,
+                timesteps=timesteps,
             )
             x_t_prev = x_t
             step_noise = torch.randn(
@@ -377,12 +687,19 @@ class Pi0RL(EnvIO, Pi0):
                     env_dim=env_dim,
                 )
 
-        return actions, {
+        result = {
             "prev_logprobs": log_probs_picked,
             "prev_values": prev_values,
             "forward_inputs": forward_inputs,
             "model_actions": x_0,
         }
+        if export:
+            result["publish_vision"] = (
+                lambda sources: exchange.publish(vision, sources, observation)
+                if exchange.prefill is not None
+                else exchange.publish(vision, sources)
+            )
+        return actions, result
 
     def _art_anchor(
         self,
@@ -433,12 +750,14 @@ class Pi0RL(EnvIO, Pi0):
     ) -> torch.Tensor:
         """Integrate the deterministic flow ODE from ``x_t`` with a cached prefix."""
         batch_size = x_t.shape[0]
-        timesteps = rl_sampler.get_timesteps(self.num_steps, x_t.device)
+        timesteps_cpu = rl_sampler.get_timesteps(self.num_steps, "cpu")
+        timestep_values = timesteps_cpu.tolist()
+        timesteps = timesteps_cpu.to(x_t.device)
         idx_step = torch.empty(batch_size, device=x_t.device, dtype=torch.long)
         for idx in range(self.num_steps):
             t_tensor = torch.full(
                 (batch_size,),
-                float(timesteps[idx].item()),
+                timestep_values[idx],
                 device=x_t.device,
                 dtype=torch.float32,
             )
@@ -454,6 +773,7 @@ class Pi0RL(EnvIO, Pi0):
                 noise_method="flow_ode",
                 noise_level=0.0,
                 num_steps=self.num_steps,
+                timesteps=timesteps,
             )
         return x_t
 
@@ -507,6 +827,102 @@ class Pi0RL(EnvIO, Pi0):
             nft_state["nft_noise_level"],
         )
 
+    @torch.no_grad()
+    def _policy_replay(self, inputs, env_name):
+        """Use the same resized RGB bytes, normalized state and token IDs as rollout."""
+        exchange = self.vision_exchange
+        if (
+            not self.training
+            or not self.pi05
+            or self.device.type != "npu"
+            or exchange is None
+            or not exchange.enabled
+            or exchange.prefill is None
+            or exchange.prefill.step != self.global_step
+            or "vision_ref" not in inputs
+        ):
+            raise RuntimeError("Invalid policy replay context")
+        state = inputs["policy_state"]
+        a = inputs["observation/image"]
+        b = inputs["observation/wrist_image"]
+        text = inputs["tokenized_prompt"]
+        mask = inputs["tokenized_prompt_mask"]
+        self._validate_policy_batch(a, b, state, text, mask)
+        dev = state.device
+        processed = {
+            "image": dict(zip(IMAGE_KEYS, (a, b, torch.zeros_like(a)), strict=True)),
+            "image_mask": {
+                k: torch.full((32,), i != 2, device=dev, dtype=torch.bool)
+                for i, k in enumerate(IMAGE_KEYS)
+            },
+            "state": state,
+            "tokenized_prompt": text,
+            "tokenized_prompt_mask": mask,
+        }
+        obs = preprocess_observation(
+            self._observation_dict_to_device(processed), train=False
+        )
+        checked = exchange.prefill.used == 0
+        if checked:
+            ref = self._observation_from_forward_inputs(inputs, env_name=env_name)
+            self._compare_policy_observations(obs, ref)
+            if getattr(self, "_byte_rgb_verified", False) is not True:
+                raise RuntimeError("Missing byte verification for policy replay")
+        get_logger().info(
+            "Policy replay step=%d card=%d offset=%d checked=%s tokens=%d",
+            self.global_step,
+            exchange.transport.device,
+            exchange.prefill.used,
+            checked,
+            text.shape[1],
+        )
+        return obs
+
+    @staticmethod
+    def _validate_policy_batch(a, b, state, text, mask):
+        if not (
+            a.shape == b.shape == (32, 224, 224, 3)
+            and a.dtype == b.dtype == torch.uint8
+            and state.shape == (32, 32)
+            and state.dtype == torch.float32
+            and text.ndim == 2
+            and text.shape == mask.shape
+            and text.shape[0] == 32
+            and text.shape[1] in (20, 21)
+            and text.dtype in (torch.int32, torch.int64)
+            and mask.dtype == torch.bool
+            and a.device == b.device == state.device == text.device == mask.device
+            and torch.isfinite(state).all().item()
+        ):
+            raise ValueError("Invalid policy replay geometry, device, or state")
+
+    @staticmethod
+    def _compare_policy_observations(obs, ref):
+        from rlinf.models.embodiment.openpi.lane_prefill import _same
+
+        for name in ("state", "tokenized_prompt", "tokenized_prompt_mask"):
+            if not _same(getattr(obs, name), getattr(ref, name)):
+                raise RuntimeError(f"Policy replay mismatch: {name}")
+        for name in ("images", "image_masks"):
+            x, y = getattr(obs, name), getattr(ref, name)
+            if (
+                set(x) != set(IMAGE_KEYS)
+                or x.keys() != y.keys()
+                or not all(_same(x[k], y[k]) for k in IMAGE_KEYS)
+            ):
+                raise RuntimeError(f"Policy replay mismatch: {name}")
+        for name in (
+            "token_ar_mask",
+            "token_loss_mask",
+            "pcd_xyz",
+            "history_time_offsets",
+        ):
+            if (
+                getattr(obs, name, None) is not None
+                or getattr(ref, name, None) is not None
+            ):
+                raise RuntimeError(f"Unexpected policy input: {name}")
+
     def _observation_from_forward_inputs(
         self,
         forward_inputs: dict[str, torch.Tensor],
@@ -525,7 +941,10 @@ class Pi0RL(EnvIO, Pi0):
             processed = self.input_transform(
                 forward_inputs, transpose=False, env_name=env_name
             )
-            observation = self._observation_dict_to_device(processed)
+            if self.rl_cfg.device_image_normalization and self.device.type == "npu":
+                observation = self._rl_observation(processed, "actor")
+            else:
+                observation = self._observation_dict_to_device(processed)
         else:
             images: dict[str, torch.Tensor] = {}
             image_masks: dict[str, torch.Tensor] = {}
@@ -581,13 +1000,36 @@ class Pi0RL(EnvIO, Pi0):
         device = chains.device
         io_spec = self._env_io(env_name)
         env_dim = self.action_env_dim if io_spec is None else io_spec.action_env_dim
-        observation = self._observation_from_forward_inputs(
-            forward_inputs, env_name=env_name
-        )
+        if rl_cfg.reuse_policy_inputs:
+            observation = self._policy_replay(forward_inputs, env_name)
+        else:
+            observation = self._observation_from_forward_inputs(
+                forward_inputs, env_name=env_name
+            )
 
-        prefix_out, prefix_mask, kv_cache = self._build_prefix_cache_for_actor(
-            observation
-        )
+        exchange = getattr(self, "vision_exchange", None)
+        vision = None
+        if exchange is not None:
+            with torch.no_grad():
+                vision = exchange.fetch(
+                    self, observation, forward_inputs.get("vision_ref")
+                )
+        if exchange is not None and getattr(exchange, "prefill", None) is not None:
+            if vision is None:
+                raise RuntimeError("Preloaded vision unavailable")
+            with torch.no_grad():
+                prefix_out, prefix_mask, kv_cache = exchange.prefill.take(
+                    self, observation, vision
+                )
+        elif vision is None:
+            prefix_out, prefix_mask, kv_cache = self._build_prefix_cache_for_actor(
+                observation
+            )
+        else:
+            with torch.no_grad():
+                prefix_out, prefix_mask, kv_cache = self.build_prefix_cache(
+                    observation, vision=vision
+                )
 
         timesteps = rl_sampler.get_timesteps(self.num_steps, device)
         if rl_cfg.joint_logprob:
@@ -630,6 +1072,7 @@ class Pi0RL(EnvIO, Pi0):
                 noise_level=rl_cfg.noise_level,
                 num_steps=self.num_steps,
                 noise_std=noise_std,
+                timesteps=timesteps,
             )
             step_logprobs.append(
                 rl_sampler.gaussian_logprob(

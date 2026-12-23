@@ -172,6 +172,32 @@ class EnvIO:
     def _observation_dict_to_device(self, processed: dict) -> Observation:
         """Convert a per-key dict into a device-resident Observation."""
         device = self.device
+        tokens = processed.get("tokenized_prompt")
+        token_mask = processed.get("tokenized_prompt_mask")
+        if (
+            isinstance(tokens, torch.Tensor)
+            and isinstance(token_mask, torch.Tensor)
+            and tokens.device.type == "cpu"
+            and token_mask.device.type == "cpu"
+            and processed.get("token_ar_mask") is None
+            and processed.get("token_loss_mask") is None
+            and tokens.ndim == 2
+            and tokens.shape == token_mask.shape
+            and token_mask.shape[1] > 1
+        ):
+            # Drop trailing prompt padding once on the host. Every token slot
+            # contributes to the prefix pass and KV cache length, while masked
+            # slots cannot affect any valid token.
+            active = token_mask.bool().any(dim=0)
+            if not active[-1]:
+                nz = active.nonzero(as_tuple=False)
+                if nz.numel():
+                    length = int(nz[-1, 0].item()) + 1
+                    processed = {
+                        **processed,
+                        "tokenized_prompt": tokens[:, :length],
+                        "tokenized_prompt_mask": token_mask[:, :length],
+                    }
         if self._config.pytorch_numerics:
             from torch.utils._pytree import tree_map
 

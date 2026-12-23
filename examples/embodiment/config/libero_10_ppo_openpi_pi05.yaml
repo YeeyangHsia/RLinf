@@ -72,6 +72,7 @@ env:
     total_num_envs: 64
     max_episode_steps: 480 # max episode steps for truncation
     max_steps_per_rollout_epoch: 480
+    rollout_continuation: True # keep unfinished episodes across rollout steps
     reward_coef: ${algorithm.reward_coef}
     skip_intermediate_renders: True
   eval:

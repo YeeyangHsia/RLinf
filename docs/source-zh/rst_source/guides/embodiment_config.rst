@@ -193,6 +193,10 @@ env
    * - ``env.train.max_steps_per_rollout_epoch`` / ``env.eval.max_steps_per_rollout_epoch``
      - 每个 rollout 轮采集的最大环境步数。必须能被 ``actor.model.num_action_chunks``
        整除。
+   * - ``env.train.rollout_continuation``
+     - episode 未结束时沿用上一次观测继续采集，不再每个 rollout 步都重置；只重置 episode
+       已结束的环境。episode 会跨连续 rollout 累积到 ``max_episode_steps``。默认
+       false，需要 ``auto_reset: false``。
    * - ``env.train.envs`` / ``env.eval.envs``
      - 以名字为 key 的多份环境配置，设置后 ``env.train`` 或 ``env.eval`` 成为异构的，每份环境配置运行在自己的一段 env worker 上。见 :doc:`hetero_envs` 。
    * - ``env.train.policy_obs`` / ``env.eval.policy_obs``

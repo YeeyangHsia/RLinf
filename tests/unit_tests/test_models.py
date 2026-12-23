@@ -155,6 +155,334 @@ def test_openpi_fused_attention_preserves_fully_masked_query_rows(monkeypatch):
         torch.testing.assert_close(fused_in.grad, eager_in.grad, rtol=1e-5, atol=1e-6)
 
 
+def test_openpi_rl_denoising_avoids_device_scalar_reads(monkeypatch):
+    from rlinf.models.embodiment.openpi.tasks import rl as rl_module
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    model = object.__new__(Pi0RL)
+    torch.nn.Module.__init__(model)
+    model.register_parameter("_dummy", torch.nn.Parameter(torch.zeros(1)))
+    model.num_steps = 3
+    model.action_horizon = 2
+    model.action_chunk = 2
+    model.action_env_dim = 1
+    model.model_action_dim = 3
+    model.rl_cfg = SimpleNamespace(
+        add_value_head=False,
+        value_after_vlm=False,
+        joint_logprob=False,
+        is_nft=False,
+        rl_mode="default",
+        noise_method="flow_sde",
+        noise_level=0.5,
+        ignore_last=False,
+    )
+    model._env_io = lambda env_name=None: None
+    model.build_prefix_cache = lambda observation: (None, None, None)
+    model.run_suffix = lambda observation, x_t, t_tensor, kv_cache, prefix_mask: x_t
+    model.velocity_from_suffix = lambda suffix_act: torch.zeros_like(suffix_act)
+    model.decode_actions = lambda x_0, state, env_name=None: x_0
+    monkeypatch.setattr(
+        rl_module,
+        "preprocess_observation",
+        lambda observation, train=False: observation,
+    )
+    monkeypatch.setattr(rl_module.random, "randint", lambda low, high: 1)
+    observation = SimpleNamespace(
+        state=torch.zeros(2, 1),
+        tokenized_prompt=torch.zeros(2, 4, dtype=torch.long),
+        tokenized_prompt_mask=torch.ones(2, 4, dtype=torch.bool),
+    )
+
+    def reject_scalar_read(tensor):
+        raise AssertionError(
+            "OpenPI denoising must not read device scalars on the host"
+        )
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(torch.Tensor, "item", reject_scalar_read)
+        actions, result = model._predict_train(
+            observation,
+            noise=None,
+            rng=torch.Generator().manual_seed(0),
+            compute_values=False,
+        )
+        endpoint = model._flow_ode_endpoint(
+            observation,
+            torch.zeros(2, 2, 3),
+            None,
+            None,
+        )
+    assert actions.shape == (2, 2, 3)
+    assert result["model_actions"].shape == (2, 2, 3)
+    assert torch.count_nonzero(endpoint) == 0
+
+
+def test_openpi_sample_mean_var_accepts_precomputed_timesteps():
+    from rlinf.models.embodiment.openpi.sampling import rl_sampler
+
+    x_t = torch.randn(2, 4, 6)
+    v_t = torch.randn(2, 4, 6)
+    idx = torch.tensor([0, 1])
+    timesteps = rl_sampler.get_timesteps(3, "cpu")
+    expected = rl_sampler.sample_mean_var(
+        x_t,
+        v_t,
+        idx,
+        noise_method="flow_sde",
+        noise_level=0.5,
+        num_steps=3,
+    )
+    actual = rl_sampler.sample_mean_var(
+        x_t,
+        v_t,
+        idx,
+        noise_method="flow_sde",
+        noise_level=0.5,
+        num_steps=3,
+        timesteps=timesteps,
+    )
+    for want, got in zip(expected, actual, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def test_openpi_npu_rope_matches_eager_rotation(monkeypatch):
+    import rlinf.models.embodiment.openpi.modules.utils as openpi_utils
+    from rlinf.models.embodiment.openpi.modules.gemma import _apply_rope_eager
+
+    calls: list[tuple[tuple[int, ...], torch.dtype, tuple[int, ...]]] = []
+
+    def fake_rotary_mul(x, cos, sin, rotary_mode="half"):
+        assert rotary_mode == "half"
+        calls.append((tuple(x.shape), x.dtype, tuple(cos.shape)))
+        x1, x2 = x.chunk(2, dim=-1)
+        return cos * x + sin * torch.cat((-x2, x1), dim=-1)
+
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu_rotary_mul=fake_rotary_mul)
+    )
+    enabled = openpi_utils._npu_rope_enabled
+    positions = torch.arange(5).repeat(2, 1)
+    x = torch.randn(2, 5, 3, 8).to(torch.bfloat16)
+
+    monkeypatch.setattr(openpi_utils, "_npu_rope_enabled", lambda x: False)
+    expected = _apply_rope_eager(x, positions=positions)
+    monkeypatch.setattr(openpi_utils, "_npu_rope_enabled", lambda x: True)
+    actual = _apply_rope_eager(x, positions=positions)
+
+    torch.testing.assert_close(actual, expected)
+    # The kernel rotates in FP32 from the D/2 table doubled to D.
+    assert calls == [((2, 5, 3, 8), torch.float32, (2, 5, 1, 8))]
+
+    # CPU tensors and shapes outside the kernel limits stay on the eager path.
+    assert not enabled(torch.randn(2, 5, 3, 8))
+
+    def fake_npu_shape(shape):
+        return SimpleNamespace(
+            device=SimpleNamespace(type="npu"), dim=lambda: 4, shape=shape
+        )
+
+    assert not enabled(fake_npu_shape((1000, 5, 8, 8)))
+    assert not enabled(fake_npu_shape((2, 5, 1000, 8)))
+    assert not enabled(fake_npu_shape((2, 5, 8, 896)))
+    assert not enabled(fake_npu_shape((2, 5, 8, 7)))
+
+
+def test_openpi_npu_rms_norm_matches_eager(monkeypatch):
+    import rlinf.models.embodiment.openpi.modules.utils as openpi_utils
+    from rlinf.models.embodiment.openpi.modules.gemma import RMSNorm
+
+    calls = []
+
+    def fake_npu_rms_norm(x, gamma, epsilon=1e-6):
+        calls.append(
+            (tuple(x.shape), x.dtype, tuple(gamma.shape), gamma.dtype, epsilon)
+        )
+        return x * torch.rsqrt(
+            torch.mean(x**2, dim=-1, keepdim=True) + epsilon
+        ) * gamma, None
+
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu_rms_norm=fake_npu_rms_norm)
+    )
+    monkeypatch.setattr(openpi_utils, "_npu_rms_norm_enabled", lambda x: True)
+
+    def eager_norm(x, scale):
+        x_float = x.float()
+        normed = x_float * torch.rsqrt(
+            torch.mean(x_float**2, dim=-1, keepdim=True) + 1e-6
+        )
+        return normed * (1.0 + scale.float())
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 5, 8, dtype=torch.bfloat16, requires_grad=True)
+    norm = RMSNorm(8)
+    with torch.no_grad():
+        norm.scale.copy_(torch.randn(8) * 0.1)
+    expected_in = x.detach().clone().requires_grad_(True)
+    expected = eager_norm(expected_in, norm.scale).to(x.dtype)
+    expected.sum().backward()
+
+    actual, gate = norm(x)
+    actual.sum().backward()
+    assert gate is None
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(x.grad, expected_in.grad)
+    assert len(calls) == 1
+    shape, dtype, gamma_shape, gamma_dtype, eps = calls[0]
+    assert shape == (2, 5, 8) and dtype == torch.float32
+    assert gamma_shape == (8,) and gamma_dtype == torch.float32 and eps == 1e-6
+
+    # Reference numerics keeps the unfused path even on NPU.
+    reference = RMSNorm(8, pytorch_numerics=True)
+    with torch.no_grad():
+        reference.scale.copy_(norm.scale)
+    reference_out, _ = reference(x.detach())
+    torch.testing.assert_close(
+        reference_out, eager_norm(x.detach(), norm.scale).to(x.dtype)
+    )
+    assert len(calls) == 1
+
+    # Adaptive RMSNorm normalizes without affine scaling and applies modulation.
+    cond = torch.randn(2, 8)
+    adaptive = RMSNorm(8, adaptive=True)
+    with torch.no_grad():
+        adaptive.ada_modulation.weight.copy_(torch.randn(24, 8) * 0.05)
+        adaptive.ada_modulation.bias.copy_(torch.randn(24) * 0.05)
+    adaptive_out, gate = adaptive(x.detach(), cond)
+    modulation = adaptive.ada_modulation(cond)
+    scale, shift, _ = torch.chunk(modulation, 3, dim=-1)
+    scale, shift = scale.unsqueeze(-2), shift.unsqueeze(-2)
+    x_float = x.detach().float()
+    expected_adaptive = x_float * torch.rsqrt(
+        torch.mean(x_float**2, dim=-1, keepdim=True) + 1e-6
+    )
+    expected_adaptive = expected_adaptive * (1.0 + scale.float()) + shift.float()
+    torch.testing.assert_close(adaptive_out, expected_adaptive.to(x.dtype))
+    assert gate.shape == (2, 1, 8)
+    assert len(calls) == 2 and calls[1][2] == (8,)
+
+
+def test_openpi_sdpa_uses_grouped_query_attention(monkeypatch):
+    import rlinf.models.embodiment.openpi.modules.gemma as gemma_module
+    import rlinf.models.embodiment.openpi.modules.utils as openpi_utils
+    from rlinf.models.embodiment.openpi.modules.gemma import Attention
+
+    seen = []
+    original_sdpa = gemma_module.F.scaled_dot_product_attention
+
+    def recording_sdpa(q, k, v, **kwargs):
+        seen.append((tuple(q.shape), tuple(k.shape), kwargs.get("enable_gqa")))
+        return original_sdpa(q, k, v, **kwargs)
+
+    monkeypatch.setattr(gemma_module.F, "scaled_dot_product_attention", recording_sdpa)
+    monkeypatch.setattr(
+        openpi_utils, "_sdpa_attention_enabled", openpi_utils._sdpa_attention_enabled
+    )
+    config = SimpleNamespace(
+        width=16, num_heads=4, num_kv_heads=1, head_dim=4, lora_configs={}
+    )
+    model = Attention([config])
+    inputs = [torch.randn(2, 4, 16)]
+    positions = torch.arange(4).repeat(2, 1)
+    mask = torch.ones(2, 1, 4, 4, dtype=torch.bool).tril()
+    openpi_utils.set_sdpa_attention(False)
+    expected, _ = model(inputs, positions, mask)
+    openpi_utils.set_sdpa_attention(True)
+    actual, _ = model(inputs, positions, mask)
+    torch.testing.assert_close(actual[0], expected[0])
+    assert seen == [((2, 4, 4, 4), (2, 1, 4, 4), True)]
+
+
+def test_openpi_sdpa_prepares_mask_once_per_module(monkeypatch):
+    import rlinf.models.embodiment.openpi.modules.gemma as gemma_module
+    import rlinf.models.embodiment.openpi.modules.utils as openpi_utils
+    from rlinf.models.embodiment.openpi.modules import gemma
+
+    config = gemma.Config(
+        width=16, depth=3, mlp_dim=32, num_heads=4, num_kv_heads=1, head_dim=4
+    )
+    monkeypatch.setattr(openpi_utils, "_sdpa_attention_enabled", True)
+    torch.manual_seed(0)
+    model = gemma.Module(
+        [config, config],
+        embed_dtype="float32",
+        adarms=[False, False],
+        use_gradient_checkpointing=False,
+    ).eval()
+    calls = []
+    original = gemma_module._prepare_sdpa_mask
+
+    def counted(mask):
+        calls.append(tuple(mask.shape))
+        return original(mask)
+
+    monkeypatch.setattr(gemma_module, "_prepare_sdpa_mask", counted)
+    inputs = [
+        torch.randn(2, 5, 16),
+        torch.randn(2, 3, 16),
+    ]
+    input_mask = torch.tensor(
+        [
+            [True, True, True, False, False, True, True, True],
+            [True, True, True, True, True, True, True, False],
+        ],
+    )
+    attn_mask = (
+        torch.ones(2, 8, 8, dtype=torch.bool)
+        & input_mask[:, None, :]
+        & input_mask[:, :, None]
+    )
+    positions = torch.cumsum(input_mask.int(), dim=1) - 1
+    with torch.no_grad():
+        actual, _ = model(inputs, positions, attn_mask)
+
+    assert calls == [(2, 1, 8, 8)]
+    monkeypatch.setattr(openpi_utils, "_sdpa_attention_enabled", False)
+    with torch.no_grad():
+        expected, _ = model(inputs, positions, attn_mask)
+    for a, e in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, e, rtol=1e-5, atol=1e-5)
+
+
+def test_openpi_npu_rope_pair_shares_tables(monkeypatch):
+    import rlinf.models.embodiment.openpi.modules.utils as openpi_utils
+    from rlinf.models.embodiment.openpi.modules.gemma import (
+        _apply_rope_eager,
+        _apply_rope_pair_eager,
+    )
+
+    positions = torch.arange(5).repeat(2, 1)
+    q = torch.randn(2, 5, 3, 8).to(torch.bfloat16)
+    k = torch.randn(2, 5, 1, 8).to(torch.bfloat16)
+
+    monkeypatch.setattr(openpi_utils, "_npu_rope_enabled", lambda x: False)
+    expected_q = _apply_rope_eager(q, positions=positions)
+    expected_k = _apply_rope_eager(k, positions=positions)
+
+    calls = []
+
+    def fake_rotary_mul(x, cos, sin, rotary_mode="half"):
+        assert rotary_mode == "half"
+        calls.append((tuple(x.shape), x.dtype, tuple(cos.shape), id(cos), id(sin)))
+        x1, x2 = x.chunk(2, dim=-1)
+        return cos * x + sin * torch.cat((-x2, x1), dim=-1)
+
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu_rotary_mul=fake_rotary_mul)
+    )
+    monkeypatch.setattr(openpi_utils, "_npu_rope_enabled", lambda x: True)
+    actual_q, actual_k = _apply_rope_pair_eager(q, k, positions=positions)
+
+    torch.testing.assert_close(actual_q, expected_q)
+    torch.testing.assert_close(actual_k, expected_k)
+    assert len(calls) == 2
+    assert calls[0][0] == (2, 5, 3, 8) and calls[1][0] == (2, 5, 1, 8)
+    assert calls[0][1] == torch.float32 and calls[1][1] == torch.float32
+    assert calls[0][2] == (2, 5, 1, 8) and calls[1][2] == (2, 5, 1, 8)
+    assert calls[0][3] == calls[1][3] and calls[0][4] == calls[1][4]
+
+
 @pytest.mark.parametrize("aspect_ratio", ["pad", "square"])
 @pytest.mark.parametrize("policy_kind", ["dm0", "pi0"])
 def test_dm0_tensor_images_match_native_padding_and_view_masks(
@@ -1733,6 +2061,67 @@ def test_openpi_prefix_preserves_camera_inputs(siglip_with_history):
     torch.testing.assert_close(input_mask, expected_mask)
 
 
+def test_openpi_prefix_skips_all_masked_cameras():
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+
+    calls = []
+
+    def vision(images):
+        calls.append(float(images[0, 0, 0, 0]))
+        batch = images.shape[0]
+        token = images.mean(dim=(1, 2, 3)).view(batch, 1, 1)
+        return token.expand(batch, 2, 4).clone(), None
+
+    masks = {
+        "base_0_rgb": torch.tensor([True, False]),
+        "left_wrist_0_rgb": torch.tensor([False, True]),
+        "right_wrist_0_rgb": torch.zeros(2, dtype=torch.bool),
+    }
+    images = {
+        "base_0_rgb": torch.full((2, 2, 2, 3), 1.0),
+        "left_wrist_0_rgb": torch.full((2, 2, 2, 3), 2.0),
+        "right_wrist_0_rgb": torch.full((2, 2, 2, 3), 3.0),
+    }
+    policy = SimpleNamespace(
+        img=vision,
+        _config=SimpleNamespace(short_memory=False, pytorch_numerics=False),
+        rlt_cfg=SimpleNamespace(use_rlt=False),
+        pcd=False,
+    )
+    obs = Observation(images=images, image_masks=masks, state=torch.zeros(2, 8))
+
+    tokens, input_mask, ar_mask = Pi0.embed_prefix(policy, obs)
+    assert calls == [1.0, 2.0]
+    torch.testing.assert_close(tokens[0, :2], torch.ones(2, 4))
+    torch.testing.assert_close(tokens[0, 2:], torch.full((2, 4), 2.0))
+    expected_mask = torch.cat(
+        [
+            masks["base_0_rgb"][:, None].expand(-1, 2),
+            masks["left_wrist_0_rgb"][:, None].expand(-1, 2),
+        ],
+        dim=1,
+    )
+    torch.testing.assert_close(input_mask, expected_mask)
+    assert ar_mask.tolist() == [False] * 4
+
+    # Partially active cameras stay on the original token layout.
+    calls.clear()
+    masks["right_wrist_0_rgb"][1] = True
+    tokens, input_mask, _ = Pi0.embed_prefix(policy, obs)
+    assert calls == [1.0, 2.0, 3.0]
+    assert tokens.shape == (2, 6, 4)
+    assert input_mask.shape == (2, 6)
+
+    # Reference numerics keeps the unfused/full-camera layout.
+    calls.clear()
+    masks["right_wrist_0_rgb"][1] = False
+    policy._config.pytorch_numerics = True
+    tokens, input_mask, _ = Pi0.embed_prefix(policy, obs)
+    assert calls == [1.0, 2.0, 3.0]
+    assert tokens.shape == (2, 6, 4)
+    assert input_mask.shape == (2, 6)
+
+
 @pytest.mark.parametrize("num_frames", [3, 8])
 def test_siglip_checkpoint_preserves_outputs_and_gradients(
     siglip_with_history, num_frames
@@ -1961,6 +2350,46 @@ def test_openpi_env_io_reads_history():
     torch.testing.assert_close(
         observation.history_time_offsets, history["time_offsets"]
     )
+
+
+def test_openpi_env_io_trims_trailing_prompt_padding():
+    from rlinf.models.embodiment.openpi.env_io import EnvIO
+
+    adapter = EnvIO()
+    adapter.device = torch.device("cpu")
+    adapter._config = SimpleNamespace(pytorch_numerics=False)
+    processed = {
+        "image": {"base_0_rgb": torch.zeros(2, 4, 4, 3)},
+        "image_mask": {"base_0_rgb": torch.ones(2, dtype=torch.bool)},
+        "state": torch.zeros(2, 8),
+        "tokenized_prompt": torch.tensor(
+            [[1, 2, 3, 0, 0, 0], [4, 5, 6, 7, 8, 0]], dtype=torch.long
+        ),
+        "tokenized_prompt_mask": torch.tensor(
+            [[1, 1, 1, 0, 0, 0], [1, 1, 1, 1, 1, 0]], dtype=torch.bool
+        ),
+    }
+
+    observation = adapter._observation_dict_to_device(processed)
+
+    assert observation.tokenized_prompt.shape == (2, 5)
+    assert observation.tokenized_prompt_mask.shape == (2, 5)
+    torch.testing.assert_close(
+        observation.tokenized_prompt,
+        torch.tensor([[1, 2, 3, 0, 0], [4, 5, 6, 7, 8]], dtype=torch.long),
+    )
+    torch.testing.assert_close(
+        observation.tokenized_prompt_mask, processed["tokenized_prompt_mask"][:, :5]
+    )
+
+    # No trailing all-false column means no slice.
+    full = {
+        **processed,
+        "tokenized_prompt": torch.ones(2, 4, dtype=torch.long),
+        "tokenized_prompt_mask": torch.ones(2, 4, dtype=torch.bool),
+    }
+    trimmed = adapter._observation_dict_to_device(full)
+    assert trimmed.tokenized_prompt.shape == (2, 4)
 
 
 def test_openpi_env_io_dispatches_per_env_pipelines_by_env_name(monkeypatch):
@@ -9414,3 +9843,428 @@ def test_arx5_sft_eval_configs_agree(monkeypatch):
     DualARX5Config(**OmegaConf.to_container(hardware, resolve=True))
     assert evaluation.env.eval.total_num_envs == 1
     assert evaluation.cluster.component_placement.rollout == 0
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_openpi_reuses_rotary_tables_within_one_forward(monkeypatch, checkpoint):
+    """Prefix and cached suffix each need a separate set of rotary tables."""
+    from rlinf.models.embodiment.openpi.modules import gemma
+    from rlinf.models.embodiment.openpi.modules import utils as openpi_utils
+
+    # This test builds CPU tensors, even on accelerator hosts.
+    monkeypatch.setattr(
+        torch.utils.checkpoint.DefaultDeviceType, "_default_device_type", "cpu"
+    )
+    monkeypatch.setattr(openpi_utils, "_torch_compile_enabled", False)
+    config = gemma.Config(
+        width=16, depth=3, mlp_dim=32, num_heads=4, num_kv_heads=1, head_dim=4
+    )
+    torch.manual_seed(16)
+    model = gemma.Module(
+        [config, config], embed_dtype="float32", use_gradient_checkpointing=checkpoint
+    ).train()
+    calls = []
+    original = gemma._rope_sin_cos
+
+    def counted(positions, **kwargs):
+        calls.append(positions.shape[-1])
+        return original(positions, **kwargs)
+
+    monkeypatch.setattr(gemma, "_rope_sin_cos", counted)
+    prefix = torch.randn(2, 5, 16, requires_grad=True)
+    suffix = torch.randn(2, 3, 16, requires_grad=True)
+    positions = torch.arange(8).repeat(2, 1)
+    mask = torch.ones(2, 8, 8, dtype=torch.bool)
+    mask[:, :5, 5:] = False
+    _, cache = model([prefix, None], positions[:, :5], mask[:, :5, :5])
+    outputs, _ = model([None, suffix], positions[:, 5:], mask[:, 5:], kv_cache=cache)
+    loss = outputs[1].square().sum()
+    gradients = torch.autograd.grad(loss, (prefix, suffix))
+    assert calls == [5, 3]
+    full, _ = model([prefix, suffix], positions, mask)
+    expected = torch.autograd.grad(full[1].square().sum(), (prefix, suffix))
+    torch.testing.assert_close(outputs[1], full[1], rtol=1e-5, atol=1e-5)
+    for got, want in zip(gradients, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
+    assert calls == [5, 3, 8]
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_openpi_byte_domain_and_full_batch(mismatch):
+    from types import SimpleNamespace
+
+    from rlinf.models.embodiment.openpi.modules.model import Observation
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    calls = []
+
+    def convert(batch):
+        obs = Observation.from_dict(batch)
+        calls.append(1)
+        if len(calls) == 1 and mismatch:
+            obs.images["wrist"][-1, -1] = 3
+        return obs
+
+    model = SimpleNamespace(
+        device=torch.device("cpu"), _observation_dict_to_device=convert
+    )
+    for n in [0, 1]:
+        image = torch.arange(256).to(torch.uint8).view(32, 8)
+        batch = {
+            "image": {"rgb": image, "wrist": image},
+            "image_mask": {},
+            "state": torch.zeros(32, 7),
+        }
+        obs = Pi0RL._rl_observation(model, batch, "actor")
+        assert model._byte_rgb_verified is (not mismatch)
+        assert len(calls) == 2 + n
+        assert torch.equal(obs.images["wrist"], image.float() / 255.0 * 2.0 - 1.0)
+        assert image.dtype == torch.uint8
+        if not n:
+            assert batch["image"]["rgb"].dtype == torch.uint8
+
+
+def test_openpi_byte_domain_default_off_and_float_passthrough():
+    from types import SimpleNamespace
+
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL, Pi0RLConfig
+
+    assert not Pi0RLConfig().device_image_normalization
+    model = SimpleNamespace(_observation_dict_to_device=lambda x: x)
+    batch = {"image": {"rgb": torch.zeros(1, 2)}}
+    assert Pi0RL._rl_observation(model, batch, "rollout") is batch
+    assert not hasattr(model, "_byte_rgb_verified")
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["exact", "signed_zero", "one_ulp", "nonfinite", "shape", "dtype", "failure"],
+)
+def test_openpi_suffix_replay_guard(mode):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    ref = torch.zeros(32, 10, 8)
+    candidate = ref.clone()
+    if mode == "signed_zero":
+        candidate[1, 0, 0] = -0.0
+    if mode == "one_ulp":
+        candidate[0, 1, 2] = torch.nextafter(torch.tensor(1.0), torch.tensor(2.0))
+        ref[0, 1, 2] = 1
+    if mode == "nonfinite":
+        candidate[2, 0, 0] = float("inf")
+    if mode == "shape":
+        candidate = candidate[:16]
+    if mode == "dtype":
+        candidate = candidate.double()
+    graph = SimpleNamespace(validated_step=None, run=Mock(return_value=candidate))
+    if mode == "failure":
+        graph.run.side_effect = RuntimeError("simulated replay failure")
+    model = SimpleNamespace(
+        _suffix_graphs={533: graph},
+        _suffix_disabled=False,
+        run_suffix=Mock(return_value=ref),
+        num_steps=5,
+        _same_suffix=Pi0RL._same_suffix,
+    )
+    mask = torch.ones((32, 533), dtype=torch.bool)
+    for i in range(5):
+        out = Pi0RL._graph_suffix(model, (2, 0, 2), None, None, None, None, mask, i)
+        if mode != "exact":
+            assert (
+                model._suffix_disabled and graph.validated_step is None and out is ref
+            )
+            return
+        assert out is candidate and not model._suffix_disabled
+        assert graph.validated_step == ((2, 2) if i == 4 else None)
+    assert model.run_suffix.call_count == 5
+    Pi0RL._graph_suffix(model, (2, 1, 2), None, None, None, None, mask, 0)
+    assert model.run_suffix.call_count == 5
+    Pi0RL._graph_suffix(model, (3, 0, 2), None, None, None, None, mask, 0)
+    assert model.run_suffix.call_count == 6
+
+
+def test_openpi_suffix_invalidates_both_widths_and_rechecks_after_sync():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    p = torch.tensor([1.0])
+    graphs = [
+        SimpleNamespace(
+            addresses=(p.data_ptr(),), manager=Mock(), validated_step=(0, 0)
+        )
+        for _ in range(2)
+    ]
+    model = SimpleNamespace(
+        parameters=lambda: [p], _suffix_graphs={532: graphs[0], 533: graphs[1]}
+    )
+    p.add_(1)
+    Pi0RL._invalidate_suffix_graphs(model)
+    assert len(model._suffix_graphs) == 2 and all(
+        g.validated_step is None for g in graphs
+    )
+    p = p.clone()
+    Pi0RL._invalidate_suffix_graphs(model)
+    assert not model._suffix_graphs
+    for g in graphs:
+        g.manager.destroy.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "field,value", [(0, 5), (1, 3), (2, -1), (2, 16), (3, 32), (4, 532)]
+)
+def test_openpi_vision_invalid_routes(field, value):
+    from rlinf.models.embodiment.openpi.vision_ipc import VisionExchange
+
+    ex = VisionExchange(SimpleNamespace(device=4))
+    rows = torch.tensor([[4, 0, 0, i, 256] for i in range(32)])
+    assert ex.routes(rows, 0) == list(range(32))
+    rows[3, field] = value
+    with pytest.raises(ValueError):
+        ex.routes(rows, 0)
+
+
+def test_openpi_vision_repeated_or_unfinished_batch():
+    from rlinf.models.embodiment.openpi.vision_ipc import VisionExchange
+
+    ex = VisionExchange(SimpleNamespace(device=4))
+    refs = torch.tensor([[4, 0, 0, i, 256] for i in range(32)])
+    ex.step = 0
+    ex.consumed = {8}
+    with pytest.raises(ValueError):
+        ex.routes(refs, 0)
+    refs[:, 1] = 1
+    with pytest.raises(ValueError):
+        ex.routes(refs, 1)
+    ex.consumed = set(range(512))
+    assert ex.routes(refs, 1) == list(range(32))
+    refs[1] = refs[0]
+    with pytest.raises(ValueError):
+        ex.routes(refs, 1)
+    with pytest.raises(ValueError):
+        ex.routes(refs.float(), 1)
+
+
+def test_openpi_vision_finite_and_bitwise():
+    from rlinf.models.embodiment.openpi.vision_ipc import VisionExchange
+
+    a = torch.tensor([0.0, 1.0], dtype=torch.bfloat16)
+    same = VisionExchange.same
+    assert same(a, a.clone())
+    assert not same(a, a.float())
+    assert not same(a, -a.abs().mul(torch.tensor([1.0, -1.0], dtype=a.dtype)))
+    assert not same(a, a.reshape(-1, 1))
+    b = a.clone()
+    b.view(torch.int16)[1] += 1
+    assert not same(a, b)
+    b[0] = float("inf")
+    assert not same(b, b)
+
+
+def test_openpi_vision_reject_dynamic_mask_or_unfrozen_tower():
+    from rlinf.models.embodiment.openpi.modules.model import IMAGE_KEYS
+    from rlinf.models.embodiment.openpi.vision_ipc import VisionExchange
+
+    net = torch.nn.Linear(2, 2).eval().requires_grad_(False)
+    model = SimpleNamespace(
+        img=net,
+        rl_cfg=SimpleNamespace(train_expert_only=True),
+        _config=SimpleNamespace(short_memory=False, pytorch_numerics=False),
+    )
+    obs = SimpleNamespace(
+        images={k: torch.empty(32, 224, 224, 3, device="meta") for k in IMAGE_KEYS},
+        image_masks={k: torch.full((32,), i < 2) for i, k in enumerate(IMAGE_KEYS)},
+    )
+    assert VisionExchange.eligible(model, obs)
+    obs.image_masks[IMAGE_KEYS[2]][1] = True
+    assert not VisionExchange.eligible(model, obs)
+    obs.image_masks[IMAGE_KEYS[2]][1] = False
+    net.train()
+    assert not VisionExchange.eligible(model, obs)
+    net.eval().requires_grad_(True)
+    assert not VisionExchange.eligible(model, obs)
+
+
+def test_openpi_vision_reject_bad_features_and_disable(monkeypatch):
+    from rlinf.models.embodiment.openpi.modules.model import IMAGE_KEYS
+    from rlinf.models.embodiment.openpi.vision_ipc import VisionExchange
+
+    tensor = torch.zeros(32, 256, 1, 2048, dtype=torch.bfloat16)
+    ex = VisionExchange(
+        SimpleNamespace(device=4, fetch=lambda refs, mask: (mask, ((tensor, tensor),)))
+    )
+    monkeypatch.setattr(ex, "eligible", lambda m, o: True)
+    obs = SimpleNamespace(state=torch.zeros(1), images=dict.fromkeys(IMAGE_KEYS))
+    model = SimpleNamespace(
+        global_step=0, img=lambda x: (torch.ones_like(tensor.squeeze(2)), None)
+    )
+    refs = torch.tensor([[4, 0, 0, i, 256] for i in range(32)])
+    assert ex.fetch(model, obs, refs) is None
+    assert not ex.enabled and not ex.consumed
+
+
+def test_openpi_calibrated_seed_manifest_and_runtime(monkeypatch, tmp_path):
+    from rlinf.models.embodiment.openpi import calibrated_init as ci
+
+    cfg = SimpleNamespace(
+        add_value_head=True,
+        train_expert_only=True,
+        is_nft=False,
+        config_name="pi05_libero",
+        rl_mode="default",
+    )
+    monkeypatch.setattr(ci, "_file_id", lambda path: ci.FILE_ID)
+    monkeypatch.setattr(ci, "_state", lambda: ci._load(42)["entry_sha"])
+    monkeypatch.setattr(torch, "initial_seed", lambda: 42)
+    source = tmp_path / "model.safetensors"
+    monkeypatch.setattr(ci, "SOURCE", None)
+    assert ci.CalibratedInit.select(source, None, cfg) is None
+    monkeypatch.setattr(ci, "SOURCE", source.resolve())
+    assert ci.CalibratedInit.select(tmp_path / "other", None, cfg) is None
+    assert ci.CalibratedInit.select(ci.SOURCE, None, cfg) is not None
+    assert ci.CalibratedInit.select(None, None, cfg) is None
+    assert ci.CalibratedInit.select(ci.SOURCE, "full", cfg) is None
+    monkeypatch.setattr(ci, "_state", lambda: "bad")
+    assert ci.CalibratedInit.select(ci.SOURCE, None, cfg) is None
+    monkeypatch.setattr(torch, "initial_seed", lambda: 1000)
+    assert ci.CalibratedInit.select(ci.SOURCE, None, cfg) is None
+    monkeypatch.setitem(ci.PINS, 42, "changed")
+    with pytest.raises(RuntimeError, match="file changed"):
+        ci._load(42)
+
+
+def test_openpi_calibrated_init_reject_incomplete_coverage():
+    from rlinf.models.embodiment.openpi.calibrated_init import CalibratedInit
+
+    ci = CalibratedInit({"extra": {"value_head.weight": "sample"}})
+    ci.names = {"backbone.weight"}
+    m = SimpleNamespace(
+        state_dict=lambda: {"backbone.weight": None, "value_head.weight": None}
+    )
+    for missing, unexpected in (
+        (["backbone.weight"], []),
+        (["value_head.weight"], ["extra"]),
+        ([], []),
+    ):
+        with pytest.raises(RuntimeError, match="fully populate"):
+            ci.check_loaded(m, missing, unexpected)
+        assert not ci.loaded
+    ci.check_loaded(m, ["value_head.weight"], [])
+    assert ci.loaded
+
+
+def test_openpi_calibrated_init_reject_invalid_input():
+    from rlinf.models.embodiment.openpi import calibrated_init as ci
+
+    entry = ci._state()
+    verify = ci.CalibratedInit({"entry_sha": entry, "config": "wrong"})
+    with pytest.raises(ValueError, match="input or RNG"):
+        verify.build(None, None)
+    assert ci._state() == entry
+
+
+def test_openpi_calibrated_init_reject_value_change(monkeypatch):
+    from rlinf.models.embodiment.openpi import calibrated_init as ci
+
+    monkeypatch.setattr(ci, "_file_id", lambda path: ci.FILE_ID)
+    verify = ci.CalibratedInit(
+        {
+            "end_sha": ci._state(),
+            "tensors": 1,
+            "elements": 2,
+            "bytes": 8,
+            "extra": {"weight": "unexpected"},
+        }
+    )
+    m = SimpleNamespace(state_dict=lambda: {"weight": torch.zeros(2)})
+    with pytest.raises(RuntimeError, match="load or final CPU RNG"):
+        verify.finish(m)
+    verify.loaded = True
+    with pytest.raises(RuntimeError, match="Value head differs"):
+        verify.finish(m)
+
+
+@pytest.mark.parametrize("issue", ["valid", "shape", "nan", "dtype", "mask", "length"])
+def test_openpi_policy_replay_geometry(issue):
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    a = torch.zeros((32, 224, 224, 3), dtype=torch.uint8)
+    b = a if issue != "shape" else a[:, :200]
+    state = torch.zeros(32, 32)
+    if issue == "nan":
+        state[3, 0] = float("nan")
+    if issue == "dtype":
+        state = state.bfloat16()
+    t = torch.ones(32, 19 if issue == "length" else 21, dtype=torch.int32)
+    m = t if issue == "mask" else t.bool()
+    if issue == "valid":
+        Pi0RL._validate_policy_batch(a, b, state, t, m)
+    else:
+        with pytest.raises(ValueError):
+            Pi0RL._validate_policy_batch(a, b, state, t, m)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "state",
+        "images",
+        "image_masks",
+        "tokenized_prompt",
+        "tokenized_prompt_mask",
+        "token_loss_mask",
+    ],
+)
+def test_openpi_policy_replay_reject_damage(key):
+    from rlinf.models.embodiment.openpi.tasks.rl import IMAGE_KEYS, Pi0RL
+
+    a = SimpleNamespace(
+        state=torch.zeros(2),
+        tokenized_prompt=torch.arange(2),
+        tokenized_prompt_mask=torch.ones(2, dtype=torch.bool),
+        images={k: torch.ones((2, 3)) for k in IMAGE_KEYS},
+        image_masks={k: torch.ones(2, dtype=torch.bool) for k in IMAGE_KEYS},
+    )
+    b = copy.deepcopy(a)
+    Pi0RL._compare_policy_observations(a, b)
+    if key == "token_loss_mask":
+        b.token_loss_mask = torch.ones(2)
+    elif key in ("images", "image_masks"):
+        getattr(b, key)[IMAGE_KEYS[1]][1] = 0
+    else:
+        getattr(b, key)[1] = 0 if key != "state" else 1e-8
+    with pytest.raises(RuntimeError):
+        Pi0RL._compare_policy_observations(a, b)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "vision_cache_id",
+        "config_name",
+        "device_image_normalization",
+        "paired_rollout",
+        "lane_prefill",
+        "train_expert_only",
+    ],
+)
+def test_openpi_policy_replay_requires_verified_path(key):
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RLConfig
+
+    params = {
+        "vision_cache_id": "test",
+        "config_name": "pi05_libero",
+        "device_image_normalization": True,
+        "paired_rollout": True,
+        "lane_prefill": True,
+        "train_expert_only": True,
+        "reuse_policy_inputs": True,
+    }
+    assert Pi0RLConfig(**params).reuse_policy_inputs
+    params[key] = None
+    with pytest.raises(ValueError, match="validated"):
+        Pi0RLConfig(**params)

@@ -130,10 +130,14 @@ def sample_actions_with_rtc_guidance(
     paper_tau = torch.tensor(0.0, device=device, dtype=noise.dtype)
     dt = torch.tensor(1.0 / num_steps, device=device, dtype=noise.dtype)
     idx_step = torch.empty(B, device=device, dtype=torch.long)
+    timesteps_cpu = rl_sampler.get_timesteps(num_steps, "cpu")
+    timestep_values = timesteps_cpu.tolist()
+    timesteps = timesteps_cpu.to(device)
 
     for idx in range(num_steps):
-        t_val = float(rl_sampler.get_timesteps(num_steps, device)[idx].item())
-        t_tensor = torch.full((B,), t_val, device=device, dtype=torch.float32)
+        t_tensor = torch.full(
+            (B,), timestep_values[idx], device=device, dtype=torch.float32
+        )
         suffix_act = pi0_model.run_suffix(
             observation, x_t, t_tensor, kv_cache, prefix_mask
         )
@@ -146,6 +150,7 @@ def sample_actions_with_rtc_guidance(
             noise_method="flow_ode",
             noise_level=0.0,
             num_steps=num_steps,
+            timesteps=timesteps,
         )
         if prev_remaining is not None and prev_remaining.numel() > 0:
             guidance_term = (target - x_t_mean) * mask

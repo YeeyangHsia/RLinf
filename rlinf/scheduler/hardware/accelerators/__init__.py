@@ -20,7 +20,7 @@ from .accelerator import (
     ProfileConfig,
 )
 from .amd_gpu import AMDGPUManager, RocprofSysConfig  # Must be imported to register
-from .ascend_npu import AscendNPUManager
+from .ascend_npu import AscendNPUManager, AscendNPUProfileConfig
 from .biren_supa import BirenSUPAManager
 from .intel_gpu import IntelGPUManager
 from .kunlun_xpu import KunlunXPUManager
@@ -37,6 +37,7 @@ __all__ = [
     "AMDGPUManager",
     "RocprofSysConfig",
     "AscendNPUManager",
+    "AscendNPUProfileConfig",
     "BirenSUPAManager",
     "IntelGPUManager",
     "NvidiaGPUManager",

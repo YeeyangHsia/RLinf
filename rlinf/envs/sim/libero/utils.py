@@ -271,3 +271,29 @@ def record_completed_episode_task_stats(
         task_success_stats[tid]["success"] += int(ok)
         logger.info(f"[libero eval] task_id={tid}, trial_id={trial_id}, success={ok}")
     return count_mask
+
+
+def resize_policy_pair(obs, *, verify=False):
+    """Resize *after* standard LIBERO orientation and preserve native pipe order."""
+    from openpi_client.image_tools import resize_with_pad
+
+    compact = obs.copy()
+    for key, orient in (
+        ("agentview_image", get_libero_image),
+        ("robot0_eye_in_hand_image", get_libero_wrist_image),
+    ):
+        image = obs[key]
+        if image.shape != (256, 256, 3) or image.dtype != np.uint8:
+            raise ValueError("Expected a native 256x256 LIBERO byte image")
+        facing = np.ascontiguousarray(orient(obs))
+        small = resize_with_pad(facing, 224, 224)
+        if small.shape != (224, 224, 3) or small.dtype != np.uint8:
+            raise RuntimeError("Invalid policy image")
+        compact[key] = np.ascontiguousarray(small[::-1, ::-1])
+        if verify:
+            raw = np.ascontiguousarray(image[::-1, ::-1])
+            if not np.array_equal(facing, raw) or not np.array_equal(
+                orient(compact), resize_with_pad(raw, 224, 224)
+            ):
+                raise RuntimeError("LIBERO orientation or resize mismatch")
+    return compact
